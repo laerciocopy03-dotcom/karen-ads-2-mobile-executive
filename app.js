@@ -1,5 +1,5 @@
 const STORAGE_KEY = "karen-ads-2-mobile-executive-v1";
-const routes = ["executive", "hunter", "opportunities", "campaigns", "presell", "reports"];
+const routes = ["executive", "hunter", "opportunities", "campaigns", "presell", "reports", "flook"];
 const markets = ["Estados Unidos", "Reino Unido", "Canadá", "Austrália", "Alemanha / DACH", "Espanha / América Latina", "Japão", "Outro"];
 let deferredInstallPrompt = null;
 
@@ -8,6 +8,8 @@ const emptyState = () => ({
   campaigns: [],
   presells: [],
   hunts: [],
+  flookTasks: [],
+  flookInbox: [],
   activity: [],
   settings: { backendUrl: "" }
 });
@@ -102,13 +104,13 @@ function renderExecutive() {
       ${moduleCard("campaigns", "↗", "Campanhas", "Preparação pausada")}
       ${moduleCard("presell", "▤", "Presell", "Páginas e verificações")}
       ${moduleCard("reports", "▥", "Relatórios", "Histórico e exportação")}
-      ${moduleCard("executive", "⌂", "Executive", "Visão geral")}
+      ${moduleCard("flook", "✦", "Flook", "Enviar tarefas e receber resultados")}
     </section>
     <section class="panel" style="margin-top:18px">
-      <p class="eyebrow">INTEGRAÇÃO FUTURA</p>
-      <h3>Backend original ainda não conectado</h3>
-      <p class="muted small">A estrutura está preparada para conectar depois ao motor e ao banco originais da KAREN. Nenhum dado real externo está sendo exibido.</p>
-      <div class="toolbar"><button class="btn secondary" id="installButton" ${deferredInstallPrompt ? "" : "disabled"}>Instalar aplicativo</button><button class="btn secondary" data-go="reports">Configurar integração</button></div>
+      <p class="eyebrow">INTEGRAÇÃO COM O FLOOK</p>
+      <h3>Ponte KAREN ↔ Flook ativa</h3>
+      <p class="muted small">Envie uma tarefa da KAREN para o Flook e importe o resultado de volta. A ponte usa compartilhamento seguro pelo aparelho; nenhum dado é enviado automaticamente e campanhas continuam pausadas.</p>
+      <div class="toolbar"><button class="btn secondary" id="installButton" ${deferredInstallPrompt ? "" : "disabled"}>Instalar aplicativo</button><button class="btn" data-go="flook">Abrir integração Flook</button></div>
       <p class="muted small">Se o botão de instalação estiver desativado, abra o endereço HTTPS no Chrome Android e use o menu ⋮ &gt; Instalar app.</p>
     </section>`;
 }
@@ -274,13 +276,70 @@ function renderReports() {
     <section class="panel" style="margin-top:12px"><h2>Atividades recentes</h2>${activity || `<p class="muted">Nenhuma atividade registrada ainda.</p>`}</section>`;
 }
 
-const views = { executive: renderExecutive, hunter: renderHunter, opportunities: renderOpportunities, campaigns: renderCampaigns, presell: renderPresell, reports: renderReports };
+function flookPacket(task) {
+  return {
+    schema: "karen-flook-task-v1",
+    task,
+    karenSnapshot: {
+      opportunities: state.opportunities,
+      campaigns: state.campaigns.map((campaign) => ({ ...campaign, status: "PAUSADA" })),
+      presells: state.presells,
+      hunts: state.hunts
+    },
+    safety: {
+      campaignsMustRemainPaused: true,
+      doNotSpendMoney: true,
+      doNotActivateAds: true,
+      doNotChangeGoogleAds: true,
+      humanApprovalRequired: true
+    },
+    expectedResponseSchema: "karen-flook-result-v1"
+  };
+}
+function renderFlook() {
+  const tasks = state.flookTasks.map((item) => `
+    <article class="card record">
+      <div class="record-head"><div><h3>${esc(item.title)}</h3><p class="muted small">${esc(item.type)} · ${new Date(item.createdAt).toLocaleString("pt-BR")}</p></div><span class="badge">${esc(item.status)}</span></div>
+      <p class="small">${esc(item.objective)}</p>
+      ${item.context ? `<p class="muted small">${esc(item.context)}</p>` : ""}
+      <div class="actions"><button class="btn" data-share-flook="${item.id}">Enviar ao Flook</button><button class="btn secondary" data-copy-flook="${item.id}">Copiar tarefa</button><button class="btn danger" data-delete="flookTasks:${item.id}">Excluir</button></div>
+    </article>`).join("");
+  const inbox = state.flookInbox.map((item) => `
+    <article class="card record">
+      <div class="record-head"><div><h3>${esc(item.title || "Resultado do Flook")}</h3><p class="muted small">${new Date(item.importedAt).toLocaleString("pt-BR")}</p></div><span class="badge">RECEBIDO</span></div>
+      <p class="small">${esc(item.summary || "Sem resumo.")}</p>
+      ${item.nextSteps ? `<p class="muted small"><b>Próximos passos:</b> ${esc(Array.isArray(item.nextSteps) ? item.nextSteps.join(" · ") : item.nextSteps)}</p>` : ""}
+    </article>`).join("");
+  return `
+    <p class="eyebrow">INTEGRAÇÃO FLOOK</p><h1>KAREN ↔ Flook</h1>
+    <p class="muted">Crie uma tarefa, envie para o Flook pelo compartilhamento do Android e importe o arquivo de resultado quando ele responder. Nada sai do aparelho sem você confirmar o envio.</p>
+    <section class="notice"><div class="notice-icon">✦</div><div><b>Controle continua com você</b><p>O Flook pode pesquisar, analisar e preparar estruturas. Campanhas importadas entram sempre pausadas e nenhuma conta real é alterada.</p></div></section>
+    <form class="panel" id="flookTaskForm" style="margin-top:18px">
+      <h2>Nova tarefa para o Flook</h2>
+      <label>Título<input name="title" required placeholder="Ex.: Validar ofertas para Google Ads Search"></label>
+      <label>Tipo<select name="type">${optionList(["Pesquisa Global Hunter", "Análise de oportunidade", "Preparar campanha pausada", "Criar ou revisar presell", "Relatório", "Outra tarefa"])}</select></label>
+      <label>Objetivo<textarea name="objective" required placeholder="Descreva exatamente o resultado que você quer receber."></textarea></label>
+      <label>Contexto e limites<textarea name="context" placeholder="Mercados, orçamento planejado, fontes e restrições. Não cole senhas ou tokens."></textarea></label>
+      <button class="btn">Criar tarefa</button>
+    </form>
+    <section class="panel" style="margin-top:12px">
+      <h2>Receber resultado do Flook</h2>
+      <p class="muted small">Importe o JSON de resultado gerado pelo Flook. Oportunidades, investigações, presells e campanhas pausadas serão acrescentadas aos registros locais.</p>
+      <div class="toolbar"><label class="btn" for="flookImportFile">Importar resultado</label><input id="flookImportFile" type="file" accept="application/json" hidden></div>
+    </section>
+    <div class="section-head"><h2>Tarefas</h2><span class="pill">${state.flookTasks.length} registros</span></div>
+    <section class="grid">${tasks || empty("Nenhuma tarefa criada", "Crie a primeira tarefa para o Flook acima.")}</section>
+    <div class="section-head"><h2>Resultados recebidos</h2><span class="pill">${state.flookInbox.length} registros</span></div>
+    <section class="grid">${inbox || empty("Nenhum resultado importado", "Os resultados do Flook aparecerão aqui.")}</section>`;
+}
+
+const views = { executive: renderExecutive, hunter: renderHunter, opportunities: renderOpportunities, campaigns: renderCampaigns, presell: renderPresell, reports: renderReports, flook: renderFlook };
 
 function render() {
   const route = currentRoute();
   document.getElementById("app").innerHTML = views[route]();
   document.querySelectorAll("[data-route]").forEach((button) => button.classList.toggle("active", button.dataset.route === route));
-  document.getElementById("connectionStatus").textContent = state.settings.backendUrl ? "API CONFIGURADA · NÃO SINCRONIZADA" : "BACKEND NÃO CONECTADO";
+  document.getElementById("connectionStatus").textContent = state.settings.backendUrl ? "FLOOK INTEGRADO · API CONFIGURADA" : "FLOOK INTEGRADO · PONTE LOCAL";
   bindViewEvents();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
@@ -341,6 +400,56 @@ function bindViewEvents() {
     event.preventDefault();
     const data = formData(presellForm);
     addRecord("presells", { ...data, disclosure: Boolean(data.disclosure), linksChecked: Boolean(data.linksChecked) }, "Presell salva.");
+  });
+
+  const flookTaskForm = document.getElementById("flookTaskForm");
+  flookTaskForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    addRecord("flookTasks", { ...formData(flookTaskForm), status: "Pronta para enviar" }, "Tarefa para o Flook criada.");
+  });
+  document.querySelectorAll("[data-copy-flook]").forEach((button) => button.addEventListener("click", async () => {
+    const task = state.flookTasks.find((item) => item.id === button.dataset.copyFlook);
+    if (!task) return;
+    const text = `Flook, execute esta tarefa da KAREN e devolva o resultado no schema karen-flook-result-v1:\n\n${JSON.stringify(flookPacket(task), null, 2)}`;
+    try { await navigator.clipboard.writeText(text); toast("Tarefa copiada. Cole na conversa com o Flook."); }
+    catch { toast("Não foi possível copiar automaticamente."); }
+  }));
+  document.querySelectorAll("[data-share-flook]").forEach((button) => button.addEventListener("click", async () => {
+    const task = state.flookTasks.find((item) => item.id === button.dataset.shareFlook);
+    if (!task) return;
+    const text = `Flook, execute esta tarefa da KAREN e devolva o resultado no schema karen-flook-result-v1:\n\n${JSON.stringify(flookPacket(task), null, 2)}`;
+    try {
+      if (navigator.share) await navigator.share({ title: `KAREN → Flook: ${task.title}`, text });
+      else { await navigator.clipboard.writeText(text); toast("Tarefa copiada. Cole na conversa com o Flook."); }
+      task.status = "Enviada pelo aparelho";
+      logActivity("Tarefa da KAREN compartilhada com o Flook.");
+      saveState();
+      render();
+    } catch {
+      toast("Envio cancelado. A tarefa continua salva.");
+    }
+  }));
+  document.getElementById("flookImportFile")?.addEventListener("change", async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (parsed?.schema !== "karen-flook-result-v1") throw new Error("schema");
+      const append = (collection, records) => {
+        if (!Array.isArray(records)) return;
+        records.forEach((record) => state[collection].unshift({ id: uid(), createdAt: new Date().toISOString(), ...record }));
+      };
+      append("hunts", parsed.hunts);
+      append("opportunities", parsed.opportunities);
+      append("presells", parsed.presells);
+      if (Array.isArray(parsed.campaigns)) parsed.campaigns.forEach((campaign) => state.campaigns.unshift({ id: uid(), createdAt: new Date().toISOString(), ...campaign, status: "PAUSADA", humanApproved: false }));
+      state.flookInbox.unshift({ id: uid(), importedAt: new Date().toISOString(), title: parsed.title, summary: parsed.summary, nextSteps: parsed.nextSteps });
+      logActivity("Resultado do Flook importado para a KAREN.");
+      saveState("Resultado do Flook importado. Campanhas mantidas pausadas.");
+      render();
+    } catch {
+      toast("Arquivo inválido. Use um resultado karen-flook-result-v1.");
+    }
   });
 
   document.getElementById("installButton")?.addEventListener("click", async () => {

@@ -1,6 +1,21 @@
-# Integração futura com o backend original da KAREN
+# Integração KAREN ↔ Flook e backend original
 
-Este documento prepara a conexão posterior. Nenhuma integração real está ativa nesta versão.
+A ponte com o Flook está ativa no PWA: a KAREN gera tarefas `karen-flook-task-v1`, o usuário compartilha pelo Android e depois importa resultados `karen-flook-result-v1`. Nenhum dado é enviado automaticamente. O backend original ainda não está conectado.
+
+## Resultado esperado do Flook
+```json
+{
+  "schema": "karen-flook-result-v1",
+  "title": "Título do resultado",
+  "summary": "Resumo verificável",
+  "nextSteps": ["Próximo passo"],
+  "hunts": [],
+  "opportunities": [],
+  "campaigns": [],
+  "presells": []
+}
+```
+Campanhas importadas são forçadas para `PAUSADA` e sem aprovação humana automática.
 
 ## Princípios
 - A API deve rodar em HTTPS.

@@ -9,6 +9,7 @@ Aplicativo web móvel (PWA) em português, com identidade visual escura e detalh
 - **Campanhas:** preparação de estruturas Google Ads sempre pausadas, sem botão de ativação.
 - **Presell:** registro de páginas, disclosure e verificação de links.
 - **Relatórios:** histórico local, exportação/importação JSON e configuração da futura API.
+- **Flook:** ponte KAREN ↔ Flook para criar tarefas, compartilhar com o Flook pelo Android e importar resultados em JSON.
 - **PWA:** manifesto, ícones 192/512, service worker e cache offline.
 
 ## Dados e segurança
@@ -26,5 +27,7 @@ Publique todos os arquivos desta pasta em um endereço HTTPS. Depois:
 2. Toque em **Instalar aplicativo**, se o botão estiver disponível; ou
 3. Use o menu **⋮ > Instalar app** / **Adicionar à tela inicial**.
 
-## Integração posterior
-O backend original ainda não está conectado. Veja `API-INTEGRACAO.md` para o contrato mínimo sugerido. A tela Relatórios permite salvar a URL HTTPS da futura API e testar `GET /health`, sem sincronizar dados.
+## Integração com o Flook
+Na aba **Flook**, crie uma tarefa e use **Enviar ao Flook**. O Android abre o compartilhamento para você escolher a conversa; nada é enviado automaticamente. Quando o Flook devolver um arquivo `karen-flook-result-v1`, importe-o na mesma aba. Campanhas importadas entram sempre pausadas.
+
+O backend original ainda não está conectado. Veja `API-INTEGRACAO.md` para o contrato da ponte e da futura API. A tela Relatórios permite salvar a URL HTTPS da futura API e testar `GET /health`, sem sincronizar dados.

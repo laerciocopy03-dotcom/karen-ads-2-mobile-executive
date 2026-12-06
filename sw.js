@@ -1,4 +1,4 @@
-const CACHE = "karen-ads-mobile-v2";
+const CACHE = "karen-ads-mobile-v3-flook";
 const ASSETS = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.webmanifest", "./icons/karen.svg", "./icons/icon-192.png", "./icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
