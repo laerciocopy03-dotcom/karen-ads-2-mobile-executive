@@ -199,7 +199,7 @@ function renderCampaigns() {
       <p class="small"><b>Palavras-chave:</b> ${esc(item.keywords || "Não informadas")}</p>
       <p class="small"><b>Negativas:</b> ${esc(item.negatives || "Não informadas")}</p>
       <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
-      <div class="actions"><button class="btn secondary" data-toggle-approval="${item.id}">${item.humanApproved ? "Remover aprovação local" : "Registrar aprovação local"}</button><button class="btn danger" data-delete="campaigns:${item.id}">Excluir</button></div>
+      <div class="actions"><button class="btn secondary" data-validate-campaign="${item.id}">Validar no backend</button><button class="btn secondary" data-send-paused="${item.id}">Enviar pausada ao Google Ads</button><button class="btn secondary" data-toggle-approval="${item.id}">${item.humanApproved ? "Remover aprovação local" : "Registrar aprovação local"}</button><button class="btn danger" data-delete="campaigns:${item.id}">Excluir</button></div>
       <p class="muted small">A aprovação local não publica nem ativa nada no Google Ads.</p>
     </article>`;
   }).join("");
@@ -217,7 +217,9 @@ function renderCampaigns() {
       </div>
       <label>Palavras-chave<textarea name="keywords" placeholder="Uma por linha, sem marca quando exigido."></textarea></label>
       <label>Palavras-chave negativas<textarea name="negatives" placeholder="Uma por linha."></textarea></label>
-      <label>Títulos e descrições<textarea name="ads" placeholder="Registre os textos para revisão."></textarea></label>
+      <label>Títulos do anúncio<textarea name="headlines" placeholder="Um por linha, 3 a 15 títulos, até 30 caracteres."></textarea></label>
+      <label>Descrições do anúncio<textarea name="descriptions" placeholder="Uma por linha, 2 a 4 descrições, até 90 caracteres."></textarea></label>
+      <label>Textos adicionais<textarea name="ads" placeholder="Registre os textos para revisão."></textarea></label>
       <label>Observações<textarea name="notes"></textarea></label>
       <button class="btn">Salvar como pausada</button>
     </form>
@@ -383,6 +385,30 @@ function bindViewEvents() {
     go("campaigns");
   }));
 
+  async function campaignApi(item, path) {
+    const base = state.settings.backendUrl;
+    if (!base) { toast("Informe a URL do backend em Relatórios."); return; }
+    if (!item.humanApproved) { toast("Registre a aprovação local antes de continuar."); return; }
+    const apiKey = prompt("Digite a chave do backend KAREN. Ela não será salva.");
+    if (!apiKey) return;
+    const lines = (value) => String(value || "").split(/\n|,/).map((entry) => entry.trim()).filter(Boolean);
+    const payload = { name: item.name, dailyBudget: Number(item.dailyBudget), finalUrl: item.destination, keywords: lines(item.keywords), negativeKeywords: lines(item.negatives), headlines: lines(item.headlines), descriptions: lines(item.descriptions), humanApproved: true, confirmPaused: true };
+    try {
+      const response = await fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": apiKey }, body: JSON.stringify(payload) });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Backend respondeu ${response.status}`);
+      logActivity(path.includes("create-paused") ? "Campanha enviada ao Google Ads como pausada." : "Campanha validada no backend; nada foi criado.");
+      saveState(path.includes("create-paused") ? "Campanha criada pausada no Google Ads." : "Validação aprovada. Nada foi criado.");
+    } catch (error) { toast(`Falha: ${error.message}`); }
+  }
+  document.querySelectorAll("[data-validate-campaign]").forEach((button) => button.addEventListener("click", () => {
+    const item = state.campaigns.find((entry) => entry.id === button.dataset.validateCampaign);
+    if (item) campaignApi(item, "/api/google-ads/campaigns/validate");
+  }));
+  document.querySelectorAll("[data-send-paused]").forEach((button) => button.addEventListener("click", () => {
+    const item = state.campaigns.find((entry) => entry.id === button.dataset.sendPaused);
+    if (item && confirm("Criar esta campanha no Google Ads somente como PAUSADA? Nenhum anúncio será ativado.")) campaignApi(item, "/api/google-ads/campaigns/create-paused");
+  }));
   const campaignForm = document.getElementById("campaignForm");
   campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("campaigns", { ...formData(campaignForm), status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
   document.querySelectorAll("[data-toggle-approval]").forEach((button) => button.addEventListener("click", () => {
