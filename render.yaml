@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: karen-google-ads-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: KAREN_ALLOWED_ORIGIN
+        value: https://laerciocopy03-dotcom.github.io
+      - key: GOOGLE_ADS_API_VERSION
+        value: v26
+      - key: GOOGLE_ADS_CUSTOMER_ID
+        value: "1583391805"
+      - key: GOOGLE_ADS_LOGIN_CUSTOMER_ID
+        value: "6179090243"
+      - key: KAREN_API_KEY
+        generateValue: true
+      - key: GOOGLE_ADS_CLIENT_ID
+        sync: false
+      - key: GOOGLE_ADS_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_ADS_REFRESH_TOKEN
+        sync: false
+      - key: GOOGLE_ADS_DEVELOPER_TOKEN
+        sync: false
