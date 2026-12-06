@@ -1,0 +1,405 @@
+const STORAGE_KEY = "karen-ads-2-mobile-executive-v1";
+const routes = ["executive", "hunter", "opportunities", "campaigns", "presell", "reports"];
+const markets = ["Estados Unidos", "Reino Unido", "Canadá", "Austrália", "Alemanha / DACH", "Espanha / América Latina", "Japão", "Outro"];
+let deferredInstallPrompt = null;
+
+const emptyState = () => ({
+  opportunities: [],
+  campaigns: [],
+  presells: [],
+  hunts: [],
+  activity: [],
+  settings: { backendUrl: "" }
+});
+
+function loadState() {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY));
+    return { ...emptyState(), ...parsed, settings: { ...emptyState().settings, ...(parsed?.settings || {}) } };
+  } catch {
+    return emptyState();
+  }
+}
+let state = loadState();
+
+function saveState(message) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (message) toast(message);
+}
+function uid() {
+  return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+function esc(value = "") {
+  return String(value).replace(/[&<>'"]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[char]));
+}
+function money(value, currency = "USD") {
+  const number = Number(value);
+  if (!Number.isFinite(number) || value === "") return "—";
+  return new Intl.NumberFormat("pt-BR", { style: "currency", currency }).format(number);
+}
+function toast(message) {
+  const el = document.getElementById("toast");
+  el.textContent = message;
+  el.classList.add("show");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => el.classList.remove("show"), 3200);
+}
+function logActivity(text) {
+  state.activity.unshift({ id: uid(), text, at: new Date().toISOString() });
+  state.activity = state.activity.slice(0, 100);
+}
+function currentRoute() {
+  const route = location.hash.replace("#", "");
+  return routes.includes(route) ? route : "executive";
+}
+function go(route) {
+  location.hash = route;
+}
+function optionList(values, selected = "") {
+  return values.map((value) => `<option ${value === selected ? "selected" : ""}>${esc(value)}</option>`).join("");
+}
+function empty(title, text) {
+  return `<div class="empty"><h3>${esc(title)}</h3><p>${esc(text)}</p></div>`;
+}
+function scoreOpportunity(item) {
+  let score = 0;
+  if (item.price) score += 10;
+  if (item.commission) score += 15;
+  if (item.epc) score += 20;
+  if (item.evidenceUrl) score += 15;
+  if (item.affiliateUrl) score += 10;
+  if (item.authorization === "Autorização escrita confirmada") score += 30;
+  else if (item.authorization === "Autorização solicitada") score += 10;
+  return Math.min(score, 100);
+}
+function classification(score, authorization) {
+  if (authorization !== "Autorização escrita confirmada") return "AGUARDAR AUTORIZAÇÃO";
+  if (score >= 85) return "A";
+  if (score >= 65) return "B";
+  if (score >= 40) return "C";
+  return "DESCARTADA";
+}
+
+function renderExecutive() {
+  const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
+  const pending = state.opportunities.length - authorized;
+  return `
+    <section class="welcome">
+      <p class="eyebrow">CENTRAL DE OPERAÇÕES</p>
+      <h1>Olá, Laercio<span>.</span></h1>
+      <p class="muted">Sua operação internacional, em um só lugar. Os números abaixo vêm somente dos registros que você cadastrar neste aparelho.</p>
+    </section>
+    <section class="metrics" aria-label="Resumo local">
+      <article class="metric"><span>Oportunidades</span><strong>${state.opportunities.length}</strong><small>${authorized} com autorização escrita</small></article>
+      <article class="metric"><span>Campanhas</span><strong>${state.campaigns.length}</strong><small>Todas pausadas</small></article>
+      <article class="metric"><span>Presells</span><strong>${state.presells.length}</strong><small>Registros locais</small></article>
+    </section>
+    <section class="notice"><div class="notice-icon">✓</div><div><b>Controle humano ativo</b><p>Campanhas permanecem pausadas. Este aplicativo não ativa anúncios, não gasta dinheiro e não altera sua conta Google Ads.</p></div></section>
+    <div class="section-head"><div><p class="eyebrow">ÁREAS DE TRABALHO</p><h2>Seu painel</h2></div><span class="pill">${pending} aguardando autorização</span></div>
+    <section class="modules">
+      ${moduleCard("hunter", "◎", "Global Hunter", "Pesquisa internacional")}
+      ${moduleCard("opportunities", "◇", "Oportunidades", "Ofertas e comissões")}
+      ${moduleCard("campaigns", "↗", "Campanhas", "Preparação pausada")}
+      ${moduleCard("presell", "▤", "Presell", "Páginas e verificações")}
+      ${moduleCard("reports", "▥", "Relatórios", "Histórico e exportação")}
+      ${moduleCard("executive", "⌂", "Executive", "Visão geral")}
+    </section>
+    <section class="panel" style="margin-top:18px">
+      <p class="eyebrow">INTEGRAÇÃO FUTURA</p>
+      <h3>Backend original ainda não conectado</h3>
+      <p class="muted small">A estrutura está preparada para conectar depois ao motor e ao banco originais da KAREN. Nenhum dado real externo está sendo exibido.</p>
+      <div class="toolbar"><button class="btn secondary" id="installButton" ${deferredInstallPrompt ? "" : "disabled"}>Instalar aplicativo</button><button class="btn secondary" data-go="reports">Configurar integração</button></div>
+      <p class="muted small">Se o botão de instalação estiver desativado, abra o endereço HTTPS no Chrome Android e use o menu ⋮ &gt; Instalar app.</p>
+    </section>`;
+}
+function moduleCard(route, icon, title, subtitle) {
+  return `<button class="module" data-go="${route}"><span class="module-icon">${icon}</span><span><b>${title}</b><small>${subtitle}</small></span><span class="chevron">›</span></button>`;
+}
+
+function renderHunter() {
+  const items = state.hunts.map((item) => `
+    <article class="card record">
+      <div class="record-head"><div><h3>${esc(item.title)}</h3><p class="muted small">${esc(item.market)} · ${esc(item.source)}</p></div><span class="badge">${esc(item.status)}</span></div>
+      <p class="small"><b>Palavras-chave:</b> ${esc(item.keywords || "Não informadas")}</p>
+      <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
+      <div class="actions"><button class="btn secondary" data-convert-hunt="${item.id}">Criar oportunidade</button><button class="btn danger" data-delete="hunts:${item.id}">Excluir</button></div>
+    </article>`).join("");
+  return `
+    <p class="eyebrow">GLOBAL HUNTER</p><h1>Pesquisa internacional</h1>
+    <p class="muted">Organize alvos de pesquisa por mercado prioritário. Este módulo registra sua investigação; ele ainda não busca dados externos automaticamente.</p>
+    <form class="panel" id="huntForm" style="margin-top:18px">
+      <h2>Nova investigação</h2>
+      <label>Título ou nicho<input name="title" required placeholder="Ex.: software de vídeo para pequenos negócios"></label>
+      <div class="form-grid">
+        <label>Mercado<select name="market">${optionList(markets)}</select></label>
+        <label>Fonte<select name="source">${optionList(["JVZoo", "WarriorPlus", "ClickBank", "Digistore24", "Muncheye", "OfferVault", "Affiliate.Wiki", "Página oficial", "Outra"])}</select></label>
+      </div>
+      <label>Palavras-chave comerciais<input name="keywords" placeholder="Separe por vírgulas"></label>
+      <label>Status<select name="status">${optionList(["A investigar", "Em análise", "Aguardando autorização", "Descartada", "Promovida a oportunidade"])}</select></label>
+      <label>Observações e evidências<textarea name="notes" placeholder="Registre somente informações verificadas e suas fontes."></textarea></label>
+      <button class="btn">Salvar investigação</button>
+    </form>
+    <div class="section-head"><h2>Investigações</h2><span class="pill">${state.hunts.length} registros</span></div>
+    <section class="grid">${items || empty("Nenhuma investigação cadastrada", "Cadastre o primeiro alvo de pesquisa acima.")}</section>`;
+}
+
+function renderOpportunities() {
+  const items = [...state.opportunities]
+    .sort((a, b) => scoreOpportunity(b) - scoreOpportunity(a))
+    .map((item) => {
+      const score = scoreOpportunity(item);
+      const commissionValue = item.price && item.commission ? Number(item.price) * Number(item.commission) / 100 : "";
+      return `<article class="card record">
+        <div class="record-head"><div><h3>${esc(item.name)}</h3><p class="muted small">${esc(item.network)} · ${esc(item.market)}</p></div><div class="score">${score}</div></div>
+        <div class="progress"><i style="width:${score}%"></i></div>
+        <div class="meta"><span class="badge ${item.authorization === "Autorização escrita confirmada" ? "" : "warn"}">${classification(score, item.authorization)}</span><span class="badge">${esc(item.authorization)}</span></div>
+        <div>
+          <div class="kv"><span>Preço</span><b>${money(item.price)}</b></div>
+          <div class="kv"><span>Comissão</span><b>${item.commission ? `${esc(item.commission)}% (${money(commissionValue)})` : "—"}</b></div>
+          <div class="kv"><span>EPC informado</span><b>${money(item.epc)}</b></div>
+        </div>
+        ${item.evidenceUrl ? `<p class="small">Evidência: <a href="${esc(item.evidenceUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.evidenceUrl)}</a></p>` : ""}
+        ${item.affiliateUrl ? `<p class="small">Link cadastrado: <a href="${esc(item.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.affiliateUrl)}</a></p>` : ""}
+        <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
+        <div class="actions"><button class="btn secondary" data-create-campaign="${item.id}">Preparar campanha pausada</button><button class="btn danger" data-delete="opportunities:${item.id}">Excluir</button></div>
+      </article>`;
+    }).join("");
+  return `
+    <p class="eyebrow">OPORTUNIDADES</p><h1>Ofertas de afiliados</h1>
+    <p class="muted">Cadastre somente dados verificados. A pontuação mede completude das evidências e autorização; ela não promete vendas.</p>
+    <form class="panel" id="opportunityForm" style="margin-top:18px">
+      <h2>Nova oportunidade</h2>
+      <label>Nome da oferta<input name="name" required></label>
+      <div class="form-grid">
+        <label>Rede<select name="network">${optionList(["ClickBank", "JVZoo", "WarriorPlus", "Digistore24", "Outra"])}</select></label>
+        <label>Mercado<select name="market">${optionList(markets)}</select></label>
+        <label>Preço (USD)<input name="price" type="number" min="0" step="0.01" inputmode="decimal"></label>
+        <label>Comissão (%)<input name="commission" type="number" min="0" max="100" step="0.01" inputmode="decimal"></label>
+        <label>EPC verificado (USD)<input name="epc" type="number" min="0" step="0.01" inputmode="decimal"></label>
+        <label>Tráfego pago<select name="authorization">${optionList(["Não verificado", "Autorização solicitada", "Autorização escrita confirmada", "Não permitido"])}</select></label>
+      </div>
+      <label>URL da evidência<input name="evidenceUrl" type="url" placeholder="https://"></label>
+      <label>Link de afiliado ou página de cadastro<input name="affiliateUrl" type="url" placeholder="https://"></label>
+      <label>Observações<textarea name="notes" placeholder="Regras de marca, direct linking, presell, países e riscos."></textarea></label>
+      <button class="btn">Salvar oportunidade</button>
+    </form>
+    <div class="section-head"><h2>Ofertas cadastradas</h2><span class="pill">${state.opportunities.length} registros</span></div>
+    <section class="grid">${items || empty("Nenhuma oferta cadastrada", "Nenhum dado fictício foi inserido. Cadastre uma oferta verificada acima.")}</section>`;
+}
+
+function renderCampaigns() {
+  const opportunityOptions = state.opportunities.map((item) => `<option value="${item.id}">${esc(item.name)}</option>`).join("");
+  const items = state.campaigns.map((item) => {
+    const opportunity = state.opportunities.find((entry) => entry.id === item.opportunityId);
+    return `<article class="card record">
+      <div class="record-head"><div><h3>${esc(item.name)}</h3><p class="muted small">${esc(opportunity?.name || "Sem oportunidade vinculada")} · ${esc(item.market)}</p></div><span class="badge warn">PAUSADA</span></div>
+      <div><div class="kv"><span>Orçamento planejado</span><b>${money(item.dailyBudget)}/dia</b></div><div class="kv"><span>Destino</span><b>${esc(item.destination || "Não definido")}</b></div><div class="kv"><span>Aprovação humana</span><b>${item.humanApproved ? "Registrada" : "Pendente"}</b></div></div>
+      <p class="small"><b>Palavras-chave:</b> ${esc(item.keywords || "Não informadas")}</p>
+      <p class="small"><b>Negativas:</b> ${esc(item.negatives || "Não informadas")}</p>
+      <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
+      <div class="actions"><button class="btn secondary" data-toggle-approval="${item.id}">${item.humanApproved ? "Remover aprovação local" : "Registrar aprovação local"}</button><button class="btn danger" data-delete="campaigns:${item.id}">Excluir</button></div>
+      <p class="muted small">A aprovação local não publica nem ativa nada no Google Ads.</p>
+    </article>`;
+  }).join("");
+  return `
+    <p class="eyebrow">CAMPANHAS</p><h1>Google Ads pausado</h1>
+    <p class="muted">Prepare estruturas para revisão humana. Não há botão de ativação e nenhuma conta real é alterada.</p>
+    <form class="panel" id="campaignForm" style="margin-top:18px">
+      <h2>Nova campanha pausada</h2>
+      <label>Nome<input name="name" required placeholder="US_Search_NonBrand_Paused"></label>
+      <div class="form-grid">
+        <label>Oportunidade<select name="opportunityId"><option value="">Sem vínculo</option>${opportunityOptions}</select></label>
+        <label>Mercado<select name="market">${optionList(markets)}</select></label>
+        <label>Orçamento planejado (USD/dia)<input name="dailyBudget" type="number" min="0" step="0.01" inputmode="decimal"></label>
+        <label>Destino / presell<input name="destination" placeholder="URL ou caminho planejado"></label>
+      </div>
+      <label>Palavras-chave<textarea name="keywords" placeholder="Uma por linha, sem marca quando exigido."></textarea></label>
+      <label>Palavras-chave negativas<textarea name="negatives" placeholder="Uma por linha."></textarea></label>
+      <label>Títulos e descrições<textarea name="ads" placeholder="Registre os textos para revisão."></textarea></label>
+      <label>Observações<textarea name="notes"></textarea></label>
+      <button class="btn">Salvar como pausada</button>
+    </form>
+    <div class="section-head"><h2>Campanhas preparadas</h2><span class="pill">${state.campaigns.length} pausadas</span></div>
+    <section class="grid">${items || empty("Nenhuma campanha preparada", "Crie uma estrutura pausada para revisão.")}</section>`;
+}
+
+function renderPresell() {
+  const items = state.presells.map((item) => `
+    <article class="card record">
+      <div class="record-head"><div><h3>${esc(item.title)}</h3><p class="muted small">${esc(item.offer || "Oferta não informada")}</p></div><span class="badge">${esc(item.status)}</span></div>
+      ${item.url ? `<p class="small"><a href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">${esc(item.url)}</a></p>` : `<p class="muted small">URL ainda não definida.</p>`}
+      <div class="meta"><span class="badge ${item.disclosure ? "" : "danger"}">${item.disclosure ? "Disclosure registrada" : "Disclosure pendente"}</span><span class="badge ${item.linksChecked ? "" : "warn"}">${item.linksChecked ? "Links verificados" : "Links pendentes"}</span></div>
+      <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
+      <div class="actions"><button class="btn danger" data-delete="presells:${item.id}">Excluir</button></div>
+    </article>`).join("");
+  return `
+    <p class="eyebrow">PRESELL</p><h1>Páginas de pré-venda</h1>
+    <p class="muted">Registre páginas, disclosure e verificações antes de qualquer publicação.</p>
+    <form class="panel" id="presellForm" style="margin-top:18px">
+      <h2>Nova presell</h2>
+      <label>Título<input name="title" required></label>
+      <div class="form-grid">
+        <label>Oferta relacionada<input name="offer"></label>
+        <label>Status<select name="status">${optionList(["Rascunho", "Em revisão", "Aprovada localmente", "Publicada externamente"])}</select></label>
+      </div>
+      <label>URL<input name="url" type="url" placeholder="https://"></label>
+      <label class="check"><input name="disclosure" type="checkbox"> Disclosure de afiliado incluída</label>
+      <label class="check"><input name="linksChecked" type="checkbox"> Links e redirecionamentos verificados</label>
+      <label>Observações<textarea name="notes" placeholder="Preço, condições, riscos e itens a confirmar."></textarea></label>
+      <button class="btn">Salvar presell</button>
+    </form>
+    <div class="section-head"><h2>Presells cadastradas</h2><span class="pill">${state.presells.length} registros</span></div>
+    <section class="grid">${items || empty("Nenhuma presell cadastrada", "Cadastre um rascunho para revisão.")}</section>`;
+}
+
+function renderReports() {
+  const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
+  const activity = state.activity.map((item) => `<div class="kv"><span>${esc(item.text)}</span><small class="muted">${new Date(item.at).toLocaleString("pt-BR")}</small></div>`).join("");
+  return `
+    <p class="eyebrow">RELATÓRIOS</p><h1>Histórico local</h1>
+    <p class="muted">Resumo dos registros salvos neste aparelho. Não inclui vendas, gastos ou resultados externos não conectados.</p>
+    <section class="grid two" style="margin-top:18px">
+      <article class="card"><h3>Operação</h3><div class="kv"><span>Investigações</span><b>${state.hunts.length}</b></div><div class="kv"><span>Oportunidades</span><b>${state.opportunities.length}</b></div><div class="kv"><span>Autorizadas por escrito</span><b>${authorized}</b></div><div class="kv"><span>Campanhas pausadas</span><b>${state.campaigns.length}</b></div><div class="kv"><span>Presells</span><b>${state.presells.length}</b></div></article>
+      <article class="card"><h3>Backup local</h3><p class="muted small">Exporte seus registros em JSON ou importe um backup anterior. Guarde o arquivo em local seguro.</p><div class="toolbar"><button class="btn" id="exportButton">Exportar JSON</button><label class="btn secondary" for="importFile">Importar JSON</label><input id="importFile" type="file" accept="application/json" hidden></div></article>
+    </section>
+    <section class="panel" style="margin-top:12px">
+      <h2>Integração com backend original</h2>
+      <p class="muted small">Informe apenas a URL pública HTTPS da futura API. Não cole senhas, tokens ou chaves privadas neste aplicativo.</p>
+      <form id="backendForm" class="grid">
+        <label>URL da API<input name="backendUrl" type="url" placeholder="https://api.exemplo.com" value="${esc(state.settings.backendUrl)}"></label>
+        <div class="toolbar"><button class="btn secondary">Salvar URL</button><button class="btn" type="button" id="healthButton">Testar /health</button></div>
+      </form>
+      <p id="healthResult" class="muted small">Nenhum teste realizado nesta sessão.</p>
+    </section>
+    <section class="panel" style="margin-top:12px"><h2>Atividades recentes</h2>${activity || `<p class="muted">Nenhuma atividade registrada ainda.</p>`}</section>`;
+}
+
+const views = { executive: renderExecutive, hunter: renderHunter, opportunities: renderOpportunities, campaigns: renderCampaigns, presell: renderPresell, reports: renderReports };
+
+function render() {
+  const route = currentRoute();
+  document.getElementById("app").innerHTML = views[route]();
+  document.querySelectorAll("[data-route]").forEach((button) => button.classList.toggle("active", button.dataset.route === route));
+  document.getElementById("connectionStatus").textContent = state.settings.backendUrl ? "API CONFIGURADA · NÃO SINCRONIZADA" : "BACKEND NÃO CONECTADO";
+  bindViewEvents();
+  window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+function formData(form) {
+  return Object.fromEntries(new FormData(form).entries());
+}
+function addRecord(collection, record, message) {
+  state[collection].unshift({ id: uid(), createdAt: new Date().toISOString(), ...record });
+  logActivity(message);
+  saveState(message);
+  render();
+}
+
+function bindViewEvents() {
+  document.querySelectorAll("[data-go]").forEach((button) => button.addEventListener("click", () => go(button.dataset.go)));
+  document.querySelectorAll("[data-delete]").forEach((button) => button.addEventListener("click", () => {
+    const [collection, id] = button.dataset.delete.split(":");
+    if (!confirm("Excluir este registro local?")) return;
+    state[collection] = state[collection].filter((item) => item.id !== id);
+    logActivity("Registro local excluído.");
+    saveState("Registro excluído.");
+    render();
+  }));
+
+  const huntForm = document.getElementById("huntForm");
+  huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
+  document.querySelectorAll("[data-convert-hunt]").forEach((button) => button.addEventListener("click", () => {
+    const hunt = state.hunts.find((item) => item.id === button.dataset.convertHunt);
+    if (!hunt) return;
+    addRecord("opportunities", { name: hunt.title, network: "Outra", market: hunt.market, price: "", commission: "", epc: "", authorization: "Não verificado", evidenceUrl: "", affiliateUrl: "", notes: hunt.notes }, "Investigação convertida em oportunidade.");
+    go("opportunities");
+  }));
+
+  const opportunityForm = document.getElementById("opportunityForm");
+  opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("opportunities", formData(opportunityForm), "Oportunidade salva."); });
+  document.querySelectorAll("[data-create-campaign]").forEach((button) => button.addEventListener("click", () => {
+    const opportunity = state.opportunities.find((item) => item.id === button.dataset.createCampaign);
+    if (!opportunity) return;
+    addRecord("campaigns", { name: `${opportunity.name} — Search Paused`, opportunityId: opportunity.id, market: opportunity.market, dailyBudget: "", destination: "", keywords: "", negatives: "", ads: "", notes: "Estrutura inicial para revisão humana.", status: "PAUSADA", humanApproved: false }, "Campanha pausada preparada.");
+    go("campaigns");
+  }));
+
+  const campaignForm = document.getElementById("campaignForm");
+  campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("campaigns", { ...formData(campaignForm), status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
+  document.querySelectorAll("[data-toggle-approval]").forEach((button) => button.addEventListener("click", () => {
+    const campaign = state.campaigns.find((item) => item.id === button.dataset.toggleApproval);
+    if (!campaign) return;
+    campaign.humanApproved = !campaign.humanApproved;
+    campaign.status = "PAUSADA";
+    logActivity(campaign.humanApproved ? "Aprovação local registrada; campanha continua pausada." : "Aprovação local removida.");
+    saveState("Campanha continua pausada.");
+    render();
+  }));
+
+  const presellForm = document.getElementById("presellForm");
+  presellForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const data = formData(presellForm);
+    addRecord("presells", { ...data, disclosure: Boolean(data.disclosure), linksChecked: Boolean(data.linksChecked) }, "Presell salva.");
+  });
+
+  document.getElementById("installButton")?.addEventListener("click", async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    render();
+  });
+
+  document.getElementById("exportButton")?.addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `karen-ads-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+    toast("Backup JSON exportado.");
+  });
+  document.getElementById("importFile")?.addEventListener("change", async (event) => {
+    const file = event.target.files[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!parsed || typeof parsed !== "object") throw new Error("invalid");
+      state = { ...emptyState(), ...parsed, settings: { ...emptyState().settings, ...(parsed.settings || {}) } };
+      state.campaigns = state.campaigns.map((campaign) => ({ ...campaign, status: "PAUSADA" }));
+      logActivity("Backup JSON importado.");
+      saveState("Backup importado. Campanhas mantidas pausadas.");
+      render();
+    } catch {
+      toast("Arquivo inválido. Nada foi importado.");
+    }
+  });
+
+  const backendForm = document.getElementById("backendForm");
+  backendForm?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    state.settings.backendUrl = formData(backendForm).backendUrl.trim().replace(/\/$/, "");
+    logActivity("URL da futura API salva localmente.");
+    saveState("URL da API salva. Nenhuma sincronização foi feita.");
+    render();
+  });
+  document.getElementById("healthButton")?.addEventListener("click", async () => {
+    const result = document.getElementById("healthResult");
+    const base = state.settings.backendUrl;
+    if (!base) { result.textContent = "Salve primeiro a URL HTTPS da API."; return; }
+    result.textContent = "Testando conexão…";
+    try {
+      const response = await fetch(`${base}/health`, { method: "GET" });
+      result.textContent = response.ok ? "API respondeu ao teste /health. A sincronização ainda precisa ser implementada." : `API respondeu com status ${response.status}.`;
+    } catch {
+      result.textContent = "Não foi possível alcançar a API. Verifique URL, HTTPS e CORS.";
+    }
+  });
+}
+
+document.querySelectorAll("[data-route]").forEach((button) => button.addEventListener("click", () => go(button.dataset.route)));
+window.addEventListener("hashchange", render);
+window.addEventListener("beforeinstallprompt", (event) => { event.preventDefault(); deferredInstallPrompt = event; if (currentRoute() === "executive") render(); });
+if ("serviceWorker" in navigator && location.protocol.startsWith("http")) navigator.serviceWorker.register("./sw.js").catch(() => {});
+render();
