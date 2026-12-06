@@ -20,3 +20,6 @@ input,select,textarea{background:linear-gradient(145deg,#0a2242,#06162e)!importa
 input::placeholder,textarea::placeholder{color:#9fc7e8!important;opacity:1}
 input:focus,select:focus,textarea:focus{outline:2px solid #18a7ff!important;border-color:#8fdcff!important;box-shadow:0 0 18px #18a7ff55!important}
 select option{background:#071426;color:#f2f8ff}
+.brand small{color:#18a7ff!important;text-shadow:0 0 10px #18a7ff88;font-weight:800}
+.status{color:#e8f4ff!important;border-color:#18a7ff!important;background:linear-gradient(145deg,#08294f,#04142b)!important;box-shadow:0 0 14px #18a7ff44}
+.status i{background:#18a7ff!important;box-shadow:0 0 10px #18a7ff}
