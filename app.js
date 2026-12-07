@@ -115,10 +115,23 @@ function renderExecutive() {
       <p class="muted small">Envie uma tarefa da KAREN para o Flook e importe o resultado de volta. A ponte usa compartilhamento seguro pelo aparelho; nenhum dado é enviado automaticamente e campanhas continuam pausadas.</p>
       <div class="toolbar"><button class="btn secondary" id="installButton" ${deferredInstallPrompt ? "" : "disabled"}>Instalar aplicativo</button><button class="btn" data-go="flook">Abrir integração Flook</button></div>
       <p class="muted small">Se o botão de instalação estiver desativado, abra o endereço HTTPS no Chrome Android e use o menu ⋮ &gt; Instalar app.</p>
-    </section>`;
+    </section>${renderIntelligence()}`;
 }
 function moduleCard(route, icon, title, subtitle) {
   return `<button class="module" data-go="${route}"><span class="module-icon">${icon}</span><span><b>${title}</b><small>${subtitle}</small></span><span class="chevron">›</span></button>`;
+}
+
+function renderIntelligence(){
+ const soon=state.producerEvents.filter(i=>{const d=new Date(i.eventDate);return d>=new Date()&&d-new Date()<=7*864e5});
+ const countries={};state.opportunities.forEach(i=>countries[i.market]=(countries[i.market]||0)+1);
+ const risks=state.campaigns.map(c=>{const o=state.opportunities.find(i=>i.id===c.opportunityId);const flags=[];if(o&&o.authorization!=="Autorização escrita confirmada")flags.push("sem autorização escrita");if(/garant|milagre|100%|renda fácil/i.test(c.ads||""))flags.push("promessa arriscada");if(!c.destination)flags.push("sem destino");return {name:c.name,flags}});
+ return `<section class="panel" style="margin-top:18px"><p class="eyebrow">KAREN INTELLIGENCE</p><h2>Central integrada</h2><p class="muted small">Global Hunter, Ofertas, Flook, WordPress, Campanhas e Relatórios usando os registros reais deste aparelho. Banco centralizado entre dispositivos ainda depende de backend com autenticação; backup/exportação JSON estão em Relatórios.</p>
+ <div class="metrics"><article class="metric"><span>Alertas 7 dias</span><strong>${soon.length}</strong><small>Eventos próximos</small></article><article class="metric"><span>Ofertas</span><strong>${state.opportunities.length}</strong><small>${Object.entries(countries).map(([k,v])=>`${esc(k)}: ${v}`).join(" · ")||"Sem país"}</small></article><article class="metric"><span>Campanhas</span><strong>${state.campaigns.length}</strong><small>Todas pausadas</small></article></div>
+ <form id="calculatorForm" class="grid"><h3>Calculadora financeira</h3><div class="form-grid"><label>Comissão comprovada (USD)<input name="commission" type="number" step="0.01" min="0" required></label><label>Conversão estimada (%)<input name="conversion" type="number" step="0.01" min="0" required></label><label>Orçamento teste (USD)<input name="budget" type="number" step="0.01" min="0"></label><label>Margem desejada (%)<input name="margin" type="number" step="0.01" min="0" value="30"></label></div><button class="btn secondary">Calcular CPC/CPA máximo</button><p id="calculatorResult" class="muted small"></p></form>
+ <form id="linkGuardForm" class="grid"><h3>Link Guard</h3><label>URL para verificar<input name="url" type="url" placeholder="https://" required></label><button class="btn secondary">Verificar HTTPS e disponibilidade</button><p id="linkGuardResult" class="muted small"></p></form>
+ <h3>Google Ads Guard</h3>${risks.length?risks.map(r=>`<div class="kv"><span>${esc(r.name)}</span><b>${r.flags.length?esc(r.flags.join(", ")):"Sem alerta básico"}</b></div>`).join(""):`<p class="muted small">Nenhuma campanha para analisar.</p>`}
+ <h3>Central de alertas</h3><p class="muted small">${soon.length?soon.map(i=>esc(i.eventTitle||i.producer)).join(" · "):"Nenhum evento próximo registrado."}</p>
+ <h3>Executive Reports</h3><div class="kv"><span>Investimento registrado</span><b>Não conectado</b></div><div class="kv"><span>Receita/lucro</span><b>Não conectado</b></div><div class="kv"><span>Auditoria</span><b>${state.activity.length} registros locais</b></div></section>`;
 }
 
 function renderHunter() {
@@ -399,6 +412,8 @@ function bindViewEvents() {
     render();
   }));
 
+  document.getElementById("calculatorForm")?.addEventListener("submit",e=>{e.preventDefault();const d=formData(e.target);const commission=Number(d.commission),conv=Number(d.conversion)/100,margin=Number(d.margin)/100;const cpa=commission*(1-margin);const cpc=cpa*conv;const sales=Number(d.budget)&&commission?Number(d.budget)/commission:0;document.getElementById("calculatorResult").textContent=`CPA máximo: US$ ${cpa.toFixed(2)} · CPC máximo: US$ ${cpc.toFixed(2)} · Ponto de equilíbrio do teste: ${sales.toFixed(2)} vendas.`;});
+  document.getElementById("linkGuardForm")?.addEventListener("submit",async e=>{e.preventDefault();const url=formData(e.target).url;const out=document.getElementById("linkGuardResult");if(!url.startsWith("https://")){out.textContent="Alerta: URL sem HTTPS/SSL.";return;}out.textContent="Verificando...";try{await fetch(url,{mode:"no-cors"});out.textContent="HTTPS presente e endereço respondeu à verificação do navegador. Redirecionamento final não é visível sem backend.";}catch{out.textContent="Não foi possível confirmar disponibilidade pelo navegador.";}});
   const huntForm = document.getElementById("huntForm");
   huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
   const producerEventForm=document.getElementById("producerEventForm");
