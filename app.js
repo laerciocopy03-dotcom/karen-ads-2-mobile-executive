@@ -8,6 +8,7 @@ const emptyState = () => ({
   campaigns: [],
   presells: [],
   hunts: [],
+  producerEvents: [],
   flookTasks: [],
   flookInbox: [],
   activity: [],
@@ -144,7 +145,34 @@ function renderHunter() {
       <button class="btn">Salvar investigação</button>
     </form>
     <div class="section-head"><h2>Investigações</h2><span class="pill">${state.hunts.length} registros</span></div>
-    <section class="grid">${items || empty("Nenhuma investigação cadastrada", "Cadastre o primeiro alvo de pesquisa acima.")}</section>`;
+    <section class="grid">${items || empty("Nenhuma investigação cadastrada", "Cadastre o primeiro alvo de pesquisa acima.")}</section>${renderProducerRadar()}`;
+}
+
+const producerEventCategories=["Workshop","Webinar","Masterclass","Live YouTube","Live Instagram","Curso/treinamento ao vivo","Lançamento de livro","Summit/congresso online","Evento gratuito","Evento pago","Lançamento de produto digital"];
+let producerEventFilters={country:"",language:"",category:"",date:""};
+function producerEventKey(item){return [item.producer,item.company,item.eventTitle,item.eventDate,item.officialUrl].map(v=>String(v||"").trim().toLowerCase()).join("|")}
+function producerEventClass(item){if(item.classification)return item.classification; if(item.eventTitle&&item.eventDate&&item.officialUrl&&item.affiliatePossibility==="Confirmada")return "A"; if(item.eventTitle&&item.officialUrl)return "B"; return "C"}
+function renderProducerRadar(){
+ const now=new Date(); const soon=state.producerEvents.filter(i=>{const d=new Date(i.eventDate);return d>=now&&d-now<=7*864e5}).sort((a,b)=>new Date(a.eventDate)-new Date(b.eventDate));
+ const filtered=state.producerEvents.filter(i=>(!producerEventFilters.country||i.country===producerEventFilters.country)&&(!producerEventFilters.language||i.language===producerEventFilters.language)&&(!producerEventFilters.category||i.category===producerEventFilters.category)&&(!producerEventFilters.date||String(i.eventDate||"").startsWith(producerEventFilters.date))).sort((a,b)=>new Date(a.eventDate||"2999")-new Date(b.eventDate||"2999"));
+ const countries=[...new Set(state.producerEvents.map(i=>i.country).filter(Boolean))]; const languages=[...new Set(state.producerEvents.map(i=>i.language).filter(Boolean))];
+ const cards=filtered.map(i=>`<article class="card record"><div class="record-head"><div><h3>${esc(i.eventTitle||i.producer)}</h3><p class="muted small">${esc(i.producer)}${i.company?` · ${esc(i.company)}`:""} · ${esc(i.country||"País não informado")} · ${esc(i.language||"Idioma não informado")}</p></div><span class="badge">${producerEventClass(i)}</span></div>
+ <div class="kv"><span>Categoria</span><b>${esc(i.category||"—")}</b></div><div class="kv"><span>Data/hora</span><b>${i.eventDate?new Date(i.eventDate).toLocaleString("pt-BR"):"Não confirmada"} ${esc(i.timezone||"")}</b></div><div class="kv"><span>Comissão comprovada</span><b>${esc(i.commission||"Não comprovada")}</b></div><div class="kv"><span>Tráfego pago</span><b>${esc(i.paidTrafficRules||"Não verificado")}</b></div><div class="kv"><span>Afiliado</span><b>${esc(i.affiliatePossibility||"Não verificado")} · ${esc(i.approvalStatus||"Não solicitado")}</b></div>
+ ${i.officialUrl?`<p class="small">Evento oficial: <a href="${esc(i.officialUrl)}" target="_blank" rel="noopener noreferrer">${esc(i.officialUrl)}</a></p>`:""}${i.registrationUrl?`<p class="small">Inscrição: <a href="${esc(i.registrationUrl)}" target="_blank" rel="noopener noreferrer">${esc(i.registrationUrl)}</a></p>`:""}${i.affiliateUrl?`<p class="small">Afiliados: <a href="${esc(i.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(i.affiliateUrl)}</a></p>`:""}
+ <p class="muted small">${esc(i.notes||"Sem observações.")}</p><div class="actions"><button class="btn danger" data-delete="producerEvents:${i.id}">Excluir</button></div></article>`).join("");
+ return `<section class="panel" style="margin-top:18px"><p class="eyebrow">RADAR DE PRODUTORES & EVENTOS INTERNACIONAIS</p><h2>Workshops, webinars e lançamentos</h2><p class="muted small">Fontes: YouTube, Instagram, páginas oficiais, plataformas próprias, JVZoo, WarriorPlus, ClickBank, Digistore24 e sites de eventos. Inscrição em evento não significa aprovação como afiliado. Nenhuma campanha é criada automaticamente.</p>
+ <div class="metrics"><article class="metric"><span>Produtores/eventos</span><strong>${state.producerEvents.length}</strong><small>Sem duplicar cadastros</small></article><article class="metric"><span>Próximos 7 dias</span><strong>${soon.length}</strong><small>Alertas locais</small></article><article class="metric"><span>Classe A</span><strong>${state.producerEvents.filter(i=>producerEventClass(i)==="A").length}</strong><small>Confirmados</small></article></div>
+ ${soon.length?`<div class="notice"><div class="notice-icon">!</div><div><b>Eventos próximos</b><p>${soon.map(i=>esc(i.eventTitle||i.producer)).join(" · ")}</p></div></div>`:""}
+ <form id="producerEventForm" class="grid" style="margin-top:14px"><h3>Novo produtor/evento verificado</h3>
+ <div class="form-grid"><label>Produtor<input name="producer" required></label><label>Empresa<input name="company"></label><label>País<input name="country"></label><label>Idioma<input name="language"></label></div>
+ <label>Produto/tema do evento<input name="eventTitle" required></label>
+ <div class="form-grid"><label>Categoria<select name="category">${optionList(producerEventCategories)}</select></label><label>Fonte<select name="source">${optionList(["YouTube","Instagram","Página oficial","Plataforma própria","JVZoo","WarriorPlus","ClickBank","Digistore24","Site de eventos","Outra"])}</select></label><label>Data e hora<input name="eventDate" type="datetime-local"></label><label>Fuso horário<input name="timezone" placeholder="Ex.: America/New_York"></label></div>
+ <label>Link oficial do evento<input name="officialUrl" type="url" placeholder="https://"></label><label>Link de inscrição<input name="registrationUrl" type="url" placeholder="https://"></label><label>Página de afiliados<input name="affiliateUrl" type="url" placeholder="https://"></label>
+ <div class="form-grid"><label>Comissão comprovada<input name="commission" placeholder="Somente se comprovada"></label><label>Classificação<select name="classification">${optionList(["A","B","C","DESCARTADO"])}</select></label><label>Divulgação como afiliado<select name="affiliatePossibility">${optionList(["Não verificado","Confirmada","Não disponível","Aguardando autorização"])}</select></label><label>Situação da aprovação<select name="approvalStatus">${optionList(["Não solicitado","Solicitado","Aprovado","Recusado","Não aplicável"])}</select></label></div>
+ <label>Regras de tráfego pago<textarea name="paidTrafficRules" placeholder="Search/PPC, marca, direct linking, presell e países — somente com evidência."></textarea></label>
+ <label>Histórico/observações<textarea name="notes" placeholder="Evidências e histórico do produtor."></textarea></label><button class="btn">Salvar no Radar</button></form>
+ <form id="producerEventFilter" class="grid" style="margin-top:14px"><h3>Calendário e filtros</h3><div class="form-grid"><label>País<select name="country"><option value="">Todos</option>${optionList(countries,producerEventFilters.country)}</select></label><label>Idioma<select name="language"><option value="">Todos</option>${optionList(languages,producerEventFilters.language)}</select></label><label>Categoria<select name="category"><option value="">Todas</option>${optionList(producerEventCategories,producerEventFilters.category)}</select></label><label>Data<input name="date" type="date" value="${esc(producerEventFilters.date)}"></label></div><button class="btn secondary">Filtrar calendário</button></form>
+ <div class="section-head"><h3>Calendário internacional</h3><span class="pill">${filtered.length} registros</span></div><section class="grid">${cards||empty("Nenhum produtor/evento cadastrado","Cadastre somente informações verificadas; nenhum dado foi inventado.")}</section></section>`;
 }
 
 function renderOpportunities() {
@@ -288,7 +316,8 @@ function flookPacket(task) {
       opportunities: state.opportunities,
       campaigns: state.campaigns.map((campaign) => ({ ...campaign, status: "PAUSADA" })),
       presells: state.presells,
-      hunts: state.hunts
+      hunts: state.hunts,
+      producerEvents: state.producerEvents
     },
     safety: {
       campaignsMustRemainPaused: true,
@@ -371,6 +400,10 @@ function bindViewEvents() {
 
   const huntForm = document.getElementById("huntForm");
   huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
+  const producerEventForm=document.getElementById("producerEventForm");
+  producerEventForm?.addEventListener("submit",(event)=>{event.preventDefault();const record=formData(producerEventForm);if(state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record))){toast("Cadastro já existe; não foi duplicado.");return;}addRecord("producerEvents",record,"Produtor/evento salvo no Radar.");});
+  const producerEventFilter=document.getElementById("producerEventFilter");
+  producerEventFilter?.addEventListener("submit",(event)=>{event.preventDefault();producerEventFilters=formData(producerEventFilter);render();});
   document.querySelectorAll("[data-convert-hunt]").forEach((button) => button.addEventListener("click", () => {
     const hunt = state.hunts.find((item) => item.id === button.dataset.convertHunt);
     if (!hunt) return;
@@ -468,6 +501,7 @@ function bindViewEvents() {
         records.forEach((record) => state[collection].unshift({ id: uid(), createdAt: new Date().toISOString(), ...record }));
       };
       append("hunts", parsed.hunts);
+      if(Array.isArray(parsed.producerEvents)) parsed.producerEvents.forEach(record=>{if(!state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record)))state.producerEvents.unshift({id:uid(),createdAt:new Date().toISOString(),...record})});
       append("opportunities", parsed.opportunities);
       append("presells", parsed.presells);
       if (Array.isArray(parsed.campaigns)) parsed.campaigns.forEach((campaign) => state.campaigns.unshift({ id: uid(), createdAt: new Date().toISOString(), ...campaign, status: "PAUSADA", humanApproved: false }));
