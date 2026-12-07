@@ -11,13 +11,15 @@ const emptyState = () => ({
   flookTasks: [],
   flookInbox: [],
   activity: [],
-  settings: { backendUrl: "" }
+  settings: { backendUrl: "https://karen-google-ads-api.laerciocopy03.workers.dev" }
 });
 
 function loadState() {
   try {
     const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY));
-    return { ...emptyState(), ...parsed, settings: { ...emptyState().settings, ...(parsed?.settings || {}) } };
+    const loaded = { ...emptyState(), ...parsed, settings: { ...emptyState().settings, ...(parsed?.settings || {}) } };
+    if (!loaded.settings.backendUrl) loaded.settings.backendUrl = emptyState().settings.backendUrl;
+    return loaded;
   } catch {
     return emptyState();
   }
