@@ -125,7 +125,7 @@ function renderIntelligence(){
  const soon=state.producerEvents.filter(i=>{const d=new Date(i.eventDate);return d>=new Date()&&d-new Date()<=7*864e5});
  const countries={};state.opportunities.forEach(i=>countries[i.market]=(countries[i.market]||0)+1);
  const risks=state.campaigns.map(c=>{const o=state.opportunities.find(i=>i.id===c.opportunityId);const flags=[];if(o&&o.authorization!=="Autorização escrita confirmada")flags.push("sem autorização escrita");if(/garant|milagre|100%|renda fácil/i.test(c.ads||""))flags.push("promessa arriscada");if(!c.destination)flags.push("sem destino");return {name:c.name,flags}});
- return `<section class="panel" style="margin-top:18px"><p class="eyebrow">KAREN INTELLIGENCE</p><h2>Central integrada</h2><p class="muted small">Global Hunter, Ofertas, Flook, WordPress, Campanhas e Relatórios usando os registros reais deste aparelho. Banco centralizado entre dispositivos ainda depende de backend com autenticação; backup/exportação JSON estão em Relatórios.</p>
+ return `<section class="panel" style="margin-top:18px"><p class="eyebrow">KAREN INTELLIGENCE</p><h2>Central integrada</h2><p class="muted small">Global Hunter, Ofertas, Flook, WordPress, Campanhas e Relatórios usando os registros reais deste aparelho. Banco centralizado e backup/exportação JSON estão em Relatórios.</p>
  <div class="metrics"><article class="metric"><span>Alertas 7 dias</span><strong>${soon.length}</strong><small>Eventos próximos</small></article><article class="metric"><span>Ofertas</span><strong>${state.opportunities.length}</strong><small>${Object.entries(countries).map(([k,v])=>`${esc(k)}: ${v}`).join(" · ")||"Sem país"}</small></article><article class="metric"><span>Campanhas</span><strong>${state.campaigns.length}</strong><small>Todas pausadas</small></article></div>
  <form id="calculatorForm" class="grid"><h3>Calculadora financeira</h3><div class="form-grid"><label>Comissão comprovada (USD)<input name="commission" type="number" step="0.01" min="0" required></label><label>Conversão estimada (%)<input name="conversion" type="number" step="0.01" min="0" required></label><label>Orçamento teste (USD)<input name="budget" type="number" step="0.01" min="0"></label><label>Margem desejada (%)<input name="margin" type="number" step="0.01" min="0" value="30"></label></div><button class="btn secondary">Calcular CPC/CPA máximo</button><p id="calculatorResult" class="muted small"></p></form>
  <form id="linkGuardForm" class="grid"><h3>Link Guard</h3><label>URL para verificar<input name="url" type="url" placeholder="https://" required></label><button class="btn secondary">Verificar HTTPS e disponibilidade</button><p id="linkGuardResult" class="muted small"></p></form>
@@ -318,6 +318,13 @@ function renderReports() {
         <div class="toolbar"><button class="btn secondary">Salvar URL</button><button class="btn" type="button" id="healthButton">Testar /health</button></div>
       </form>
       <p id="healthResult" class="muted small">Nenhum teste realizado nesta sessão.</p>
+      <h3 style="margin-top:16px">Banco centralizado</h3>
+      <p class="muted small">Sincronize os registros entre celular e computador pelo backend. A chave é pedida aqui, usada só nesta ação e não fica salva no aparelho. Ao baixar, registros locais são preservados e duplicados são ignorados. Campanhas continuam pausadas.</p>
+      <form id="syncForm" class="grid">
+        <label>Chave de sincronização<input name="syncKey" type="password" autocomplete="off" placeholder="Sua chave da KAREN"></label>
+        <div class="toolbar"><button class="btn" type="button" id="syncUploadButton">Enviar para o banco</button><button class="btn secondary" type="button" id="syncDownloadButton">Baixar do banco</button></div>
+      </form>
+      <p id="syncResult" class="muted small"></p>
     </section>
     <section class="panel" style="margin-top:12px"><h2>Atividades recentes</h2>${activity || `<p class="muted">Nenhuma atividade registrada ainda.</p>`}</section>`;
 }
@@ -580,10 +587,45 @@ function bindViewEvents() {
     result.textContent = "Testando conexão…";
     try {
       const response = await fetch(`${base}/health`, { method: "GET" });
-      result.textContent = response.ok ? "API respondeu ao teste /health. A sincronização ainda precisa ser implementada." : `API respondeu com status ${response.status}.`;
+      result.textContent = response.ok ? "API respondeu ao teste /health." : `API respondeu com status ${response.status}.`;
     } catch {
       result.textContent = "Não foi possível alcançar a API. Verifique URL, HTTPS e CORS.";
     }
+  });
+  const syncKeyValue = () => document.querySelector('#syncForm input[name="syncKey"]')?.value.trim() || "";
+  const syncOut = () => document.getElementById("syncResult");
+  document.getElementById("syncUploadButton")?.addEventListener("click", async () => {
+    const out = syncOut(); const key = syncKeyValue();
+    if (!key) { out.textContent = "Informe a chave de sincronização."; return; }
+    out.textContent = "Enviando para o banco centralizado...";
+    try {
+      const payload = { ...state, campaigns: state.campaigns.map((c) => ({ ...c, status: "PAUSADA" })) };
+      const r = await fetch(`${state.settings.backendUrl}/api/sync`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": key }, body: JSON.stringify(payload) });
+      const d = await r.json().catch(() => ({}));
+      out.textContent = r.ok ? "Registros enviados ao banco centralizado. Campanhas mantidas pausadas." : (d.error || `Falha na sincronização (status ${r.status}).`);
+      if (r.ok) { logActivity("Sincronização enviada ao banco centralizado."); saveState(); }
+    } catch { out.textContent = "Não foi possível alcançar o backend de sincronização."; }
+  });
+  document.getElementById("syncDownloadButton")?.addEventListener("click", async () => {
+    const out = syncOut(); const key = syncKeyValue();
+    if (!key) { out.textContent = "Informe a chave de sincronização."; return; }
+    out.textContent = "Baixando do banco centralizado...";
+    try {
+      const r = await fetch(`${state.settings.backendUrl}/api/sync`, { headers: { "X-Karen-Api-Key": key } });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok) { out.textContent = d.error || `Falha ao baixar (status ${r.status}).`; return; }
+      const remote = d.data;
+      if (!remote) { out.textContent = "Banco centralizado ainda vazio. Envie primeiro deste aparelho."; return; }
+      let added = 0;
+      for (const col of ["opportunities","campaigns","presells","hunts","producerEvents","flookTasks","flookInbox","activity"]) {
+        const ids = new Set((state[col]||[]).map((i) => i.id));
+        for (const item of remote[col] || []) { if (item.id && !ids.has(item.id)) { state[col].push(item); added++; } }
+      }
+      state.campaigns = state.campaigns.map((c) => ({ ...c, status: "PAUSADA" }));
+      logActivity(`Sincronização baixada do banco centralizado: ${added} registros novos.`);
+      saveState();
+      out.textContent = `Sincronização concluída: ${added} registro(s) novo(s) incorporado(s), locais preservados, campanhas pausadas.`;
+    } catch { out.textContent = "Não foi possível alcançar o backend de sincronização."; }
   });
 }
 
