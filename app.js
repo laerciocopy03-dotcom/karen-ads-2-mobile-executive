@@ -88,6 +88,9 @@ function classification(score, authorization) {
 function renderExecutive() {
   const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
   const pending = state.opportunities.length - authorized;
+  const focus = state.opportunities.find((item) => item.isMainFocus);
+  const totals = state.opportunities.reduce((acc, item) => { acc.invested += Number(item.invested) || 0; acc.revenue += Number(item.revenue) || 0; acc.sales += Number(item.sales) || 0; return acc; }, { invested: 0, revenue: 0, sales: 0 });
+  const roi = totals.invested > 0 ? ((totals.revenue - totals.invested) / totals.invested) * 100 : null;
   return `
     <section class="welcome">
       <p class="eyebrow">CENTRAL DE OPERAÇÕES</p>
@@ -98,6 +101,8 @@ function renderExecutive() {
       <article class="metric"><span>Oportunidades</span><strong>${state.opportunities.length}</strong><small>${authorized} com autorização escrita</small></article>
       <article class="metric"><span>Campanhas</span><strong>${state.campaigns.length}</strong><small>Todas pausadas</small></article>
       <article class="metric"><span>Presells</span><strong>${state.presells.length}</strong><small>Registros locais</small></article>
+      <article class="metric"><span>Foco principal</span><strong>${focus ? esc(focus.name) : "—"}</strong><small>${focus ? "Um lançamento por vez" : "Nenhum marcado"}</small></article>
+      <article class="metric"><span>Retorno registrado</span><strong>${roi === null ? "—" : `${roi.toFixed(0)}%`}</strong><small>${money(totals.revenue, "BRL")} faturados · ${totals.sales} vendas · ${money(totals.invested, "BRL")} investidos</small></article>
     </section>
     <section class="notice"><div class="notice-icon">✓</div><div><b>Controle humano ativo</b><p>Campanhas permanecem pausadas. Este aplicativo não ativa anúncios, não gasta dinheiro e não altera sua conta Google Ads.</p></div></section>
     <div class="section-head"><div><p class="eyebrow">ÁREAS DE TRABALHO</p><h2>Seu painel</h2></div><span class="pill">${pending} aguardando autorização</span></div>
@@ -108,6 +113,12 @@ function renderExecutive() {
       ${moduleCard("presell", "▤", "Presell", "Páginas e verificações")}
       ${moduleCard("reports", "▥", "Relatórios", "Histórico e exportação")}
       ${moduleCard("flook", "✦", "Flook", "Enviar tarefas e receber resultados")}
+    </section>
+    <section class="panel" style="margin-top:18px">
+      <p class="eyebrow">CENTRAL ESTILO HUBIFY — PRODUTO, PÁGINA, CAMPANHA E MÉTRICA</p>
+      <h3>Do produto à métrica, em um só fluxo</h3>
+      <p class="muted small">Ficha do produto, central por produtor, gerador de presell e painel de métricas — tudo a partir dos seus registros reais. Nada é inventado e nada é publicado sozinho.</p>
+      <div class="toolbar"><button class="btn secondary" data-go="opportunities">Ficha e central de produtos</button><button class="btn secondary" data-go="presell">Gerar presell</button><button class="btn secondary" data-go="reports">Ver métricas</button></div>
     </section>
     <section class="panel" style="margin-top:18px">
       <p class="eyebrow">INTEGRAÇÃO COM O FLOOK</p>
@@ -195,19 +206,39 @@ function renderOpportunities() {
     .map((item) => {
       const score = scoreOpportunity(item);
       const commissionValue = item.price && item.commission ? Number(item.price) * Number(item.commission) / 100 : "";
+      const invested = Number(item.invested) || 0;
+      const revenue = Number(item.revenue) || 0;
+      const roi = invested > 0 ? ((revenue - invested) / invested) * 100 : null;
       return `<article class="card record">
         <div class="record-head"><div><h3>${esc(item.name)}</h3><p class="muted small">${esc(item.network)} · ${esc(item.market)}</p></div><div class="score">${score}</div></div>
         <div class="progress"><i style="width:${score}%"></i></div>
-        <div class="meta"><span class="badge ${item.authorization === "Autorização escrita confirmada" ? "" : "warn"}">${classification(score, item.authorization)}</span><span class="badge">${esc(item.authorization)}</span></div>
+        <div class="meta"><span class="badge ${item.authorization === "Autorização escrita confirmada" ? "" : "warn"}">${classification(score, item.authorization)}</span><span class="badge">${esc(item.authorization)}</span>${item.isMainFocus ? `<span class="badge">★ FOCO PRINCIPAL</span>` : ""}</div>
         <div>
           <div class="kv"><span>Preço</span><b>${money(item.price)}</b></div>
           <div class="kv"><span>Comissão</span><b>${item.commission ? `${esc(item.commission)}% (${money(commissionValue)})` : "—"}</b></div>
           <div class="kv"><span>EPC informado</span><b>${money(item.epc)}</b></div>
         </div>
+        <div>
+          <div class="kv"><span>Garimpagem</span><b>${esc(item.discoveryMethod || "—")}</b></div>
+          <div class="kv"><span>Contato com produtor</span><b>${esc(item.contactStatus || "Não contatado")}${item.contactDate ? ` · ${esc(item.contactDate)}` : ""}</b></div>
+          ${item.producerEmail ? `<div class="kv"><span>E-mail do produtor</span><b>${esc(item.producerEmail)}</b></div>` : ""}
+          <div class="kv"><span>Investido</span><b>${money(item.invested, "BRL")}</b></div>
+          <div class="kv"><span>Faturado</span><b>${money(item.revenue, "BRL")}</b></div>
+          <div class="kv"><span>Vendas</span><b>${item.sales ? esc(item.sales) : "—"}</b></div>
+          <div class="kv"><span>Retorno (ROI)</span><b>${roi === null ? "—" : `${roi.toFixed(0)}%`}</b></div>
+        </div>
+        ${item.priceAlert ? `<div class="notice"><div class="notice-icon">!</div><div><b>Alerta de preço/desconto</b><p>${esc(item.priceAlert)}</p></div></div>` : ""}
+        ${item.producer ? `<div class="kv"><span>Produtor</span><b>${esc(item.producer)}</b></div>` : ""}
+        ${item.angle ? `<div class="kv"><span>Ângulo</span><b>${esc(item.angle)}</b></div>` : ""}
+        ${item.audience ? `<div class="kv"><span>Público-alvo</span><b>${esc(item.audience)}</b></div>` : ""}
+        ${item.pain ? `<p class="small"><b>Dor:</b> ${esc(item.pain)}</p>` : ""}
+        ${item.promise ? `<p class="small"><b>Promessa:</b> ${esc(item.promise)}</p>` : ""}
+        ${item.evidence ? `<p class="small"><b>Prova:</b> ${esc(item.evidence)}</p>` : ""}
+        ${item.strategySteps ? `<p class="small"><b>Estratégia passo a passo:</b><br>${item.strategySteps.split(/\n/).map((step) => step.trim()).filter(Boolean).map((step, index) => `${index + 1}. ${esc(step)}`).join("<br>")}</p>` : ""}
         ${item.evidenceUrl ? `<p class="small">Evidência: <a href="${esc(item.evidenceUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.evidenceUrl)}</a></p>` : ""}
         ${item.affiliateUrl ? `<p class="small">Link cadastrado: <a href="${esc(item.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.affiliateUrl)}</a></p>` : ""}
         <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
-        <div class="actions"><button class="btn secondary" data-create-campaign="${item.id}">Preparar campanha pausada</button><button class="btn danger" data-delete="opportunities:${item.id}">Excluir</button></div>
+        <div class="actions"><button class="btn secondary" data-create-campaign="${item.id}">Preparar campanha pausada</button><button class="btn secondary" data-generate-presell="${item.id}">Gerar presell (rascunho)</button><button class="btn danger" data-delete="opportunities:${item.id}">Excluir</button></div>
       </article>`;
     }).join("");
   return `
@@ -226,11 +257,53 @@ function renderOpportunities() {
       </div>
       <label>URL da evidência<input name="evidenceUrl" type="url" placeholder="https://"></label>
       <label>Link de afiliado ou página de cadastro<input name="affiliateUrl" type="url" placeholder="https://"></label>
+      <div class="form-grid">
+        <label>Como garimpou<select name="discoveryMethod">${optionList(["Biblioteca de anúncios", "JVZoo", "Muncheye", "ClickBank", "WarriorPlus", "YouTube", "Instagram", "Indicação", "Outra"])}</select></label>
+        <label>Contato com o produtor<select name="contactStatus">${optionList(["Não contatado", "E-mail enviado", "Respondido", "Aprovado", "Recusado", "Sem resposta há 30+ dias"])}</select></label>
+        <label>E-mail do produtor<input name="producerEmail" type="email" placeholder="contato@produtor.com"></label>
+        <label>Data do contato<input name="contactDate" type="date"></label>
+      </div>
+      <h3 style="margin-top:6px">Ficha do produto</h3>
+      <p class="muted small">Preencha só com o que você verificou na página oficial do produto. Campos vazios ficam em branco — nada é inventado.</p>
+      <div class="form-grid">
+        <label>Produtor<input name="producer" placeholder="Ex.: Aleksei Viktorov"></label>
+        <label>Ângulo da oferta<input name="angle" placeholder="Ex.: preparação para chamadas com clientes"></label>
+      </div>
+      <label>Público-alvo<input name="audience" placeholder="Ex.: freelancers que vendem por chamada"></label>
+      <label>Dor principal<textarea name="pain" placeholder="Qual problema o produto resolve, nas palavras da página oficial?"></textarea></label>
+      <label>Promessa do produto<textarea name="promise" placeholder="O que o produto promete, nas palavras da página oficial?"></textarea></label>
+      <label>Prova / evidência<textarea name="evidence" placeholder="Depoimentos, números ou garantias mostrados na página oficial."></textarea></label>
+      <label>Estratégia passo a passo<textarea name="strategySteps" placeholder="Um passo por linha. Ex.: pedir aprovação na JVZoo, montar presell, subir campanha pausada"></textarea></label>
+      <label class="check"><input type="checkbox" name="isMainFocus"> Lançamento principal — foco único, um por vez</label>
+      <div class="form-grid">
+        <label>Investido (R$)<input name="invested" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ex.: 950"></label>
+        <label>Faturado (R$)<input name="revenue" type="number" min="0" step="0.01" inputmode="decimal" placeholder="Ex.: 19400"></label>
+        <label>Vendas<input name="sales" type="number" min="0" step="1" inputmode="numeric" placeholder="Ex.: 100"></label>
+      </div>
+      <label>Alerta de preço/desconto<input name="priceAlert" placeholder="Ex.: Black Friday 50% OFF até 20/12 — revisar descrições"></label>
       <label>Observações<textarea name="notes" placeholder="Regras de marca, direct linking, presell, países e riscos."></textarea></label>
       <button class="btn">Salvar oportunidade</button>
     </form>
     <div class="section-head"><h2>Ofertas cadastradas</h2><span class="pill">${state.opportunities.length} registros</span></div>
-    <section class="grid">${items || empty("Nenhuma oferta cadastrada", "Nenhum dado fictício foi inserido. Cadastre uma oferta verificada acima.")}</section>`;
+    <section class="grid">${items || empty("Nenhuma oferta cadastrada", "Nenhum dado fictício foi inserido. Cadastre uma oferta verificada acima.")}</section>${renderProducerHub()}`;
+}
+
+function groupByProducer(items) {
+  const groups = {};
+  items.forEach((item) => {
+    const key = (item.producer || "").trim() || "Produtor não informado";
+    (groups[key] = groups[key] || []).push(item);
+  });
+  return groups;
+}
+function renderProducerHub() {
+  if (!state.opportunities.length) return "";
+  const groups = groupByProducer(state.opportunities);
+  const cards = Object.entries(groups).sort((a, b) => b[1].length - a[1].length).map(([producer, items]) => `
+    <article class="card"><h3>${esc(producer)}</h3><p class="muted small">${items.length} produto(s) registrado(s) — só dados já cadastrados nesta KAREN.</p>
+    ${items.map((item) => `<div class="kv"><span>${esc(item.name)}</span><b>${esc(item.market)} · ${money(item.price)} · ${esc(item.authorization)}</b></div>`).join("")}
+    <p class="muted small">Outros produtos do mesmo produtor aparecem aqui quando você cadastra a oferta com o mesmo nome de produtor.</p></article>`).join("");
+  return `<div class="section-head"><h2>Central de produtos por produtor</h2><span class="pill">${Object.keys(groups).length} produtor(es)</span></div><section class="grid">${cards}</section>`;
 }
 
 function renderCampaigns() {
@@ -271,7 +344,33 @@ function renderCampaigns() {
     <section class="grid">${items || empty("Nenhuma campanha preparada", "Crie uma estrutura pausada para revisão.")}</section>`;
 }
 
+function buildPresellDraft(item) {
+  const priceLine = item.price ? `Preço informado na página oficial: ${money(item.price)}.` : "Preço: conferir na página oficial antes de publicar.";
+  const ctaLine = item.affiliateUrl ? `Ver a oferta oficial: ${item.affiliateUrl}` : "Ver a oferta oficial (link de afiliado a confirmar antes de publicar).";
+  const notes = [
+    `TÍTULO: ${item.name || "Produto"}`,
+    ``,
+    `DOR: ${item.pain || "Preencher com a dor verificada na página oficial."}`,
+    ``,
+    `BENEFÍCIO / PROMESSA: ${item.promise || "Preencher com a promessa da página oficial."}`,
+    ``,
+    `PROVA: ${item.evidence || "Preencher somente com provas mostradas na página oficial."}`,
+    ``,
+    `ÂNGULO: ${item.angle || "—"}`,
+    `PÚBLICO: ${item.audience || "—"}`,
+    ``,
+    `CHAMADA PARA AÇÃO: ${ctaLine}`,
+    ``,
+    `DISCLOSURE DE AFILIADO: Este conteúdo contém links de afiliado. Se você comprar por eles, posso receber uma comissão, sem custo extra para você.`,
+    ``,
+    priceLine,
+    `RASCUNHO — revisar antes de publicar. Nada aqui foi publicado automaticamente.`
+  ].join("\n");
+  return { title: item.name ? `Presell — ${item.name}` : "Presell — rascunho", offer: item.name || "", status: "Rascunho", url: "", disclosure: true, linksChecked: false, notes };
+}
+
 function renderPresell() {
+  const opportunityOptions = state.opportunities.map((item) => `<option value="${item.id}">${esc(item.name)}</option>`).join("");
   const items = state.presells.map((item) => `
     <article class="card record">
       <div class="record-head"><div><h3>${esc(item.title)}</h3><p class="muted small">${esc(item.offer || "Oferta não informada")}</p></div><span class="badge">${esc(item.status)}</span></div>
@@ -283,6 +382,11 @@ function renderPresell() {
   return `
     <p class="eyebrow">PRESELL</p><h1>Páginas de pré-venda</h1>
     <p class="muted">Registre páginas, disclosure e verificações antes de qualquer publicação.</p>
+    <form class="panel" id="presellGeneratorForm" style="margin-top:18px">
+      <h2>Gerador de presell (rascunho)</h2>
+      <p class="muted small">Gera a estrutura da presell a partir dos dados reais da oportunidade: título, dor, benefício, prova, CTA e disclosure. Sempre como rascunho para revisão — nada é publicado.</p>
+      ${state.opportunities.length ? `<label>Oportunidade<select name="opportunityId">${opportunityOptions}</select></label><button class="btn">Gerar rascunho de presell</button>` : `<p class="muted small">Cadastre primeiro uma oportunidade em Ofertas para gerar a presell dela.</p>`}
+    </form>
     <form class="panel" id="presellForm" style="margin-top:18px">
       <h2>Nova presell</h2>
       <label>Título<input name="title" required></label>
@@ -300,6 +404,26 @@ function renderPresell() {
     <section class="grid">${items || empty("Nenhuma presell cadastrada", "Cadastre um rascunho para revisão.")}</section>`;
 }
 
+function renderMetricsPanel() {
+  const totals = state.opportunities.reduce((acc, item) => { acc.invested += Number(item.invested) || 0; acc.revenue += Number(item.revenue) || 0; acc.sales += Number(item.sales) || 0; return acc; }, { invested: 0, revenue: 0, sales: 0 });
+  const roi = totals.invested > 0 ? ((totals.revenue - totals.invested) / totals.invested) * 100 : null;
+  const withNumbers = state.opportunities.filter((item) => Number(item.invested) > 0 || Number(item.revenue) > 0).length;
+  return `<section class="panel" style="margin-top:12px">
+      <p class="eyebrow">PAINEL DE MÉTRICAS</p><h2>Resultados registrados</h2>
+      <p class="muted small">Estes números vêm somente dos registros que você cadastrou nas oportunidades. Nenhuma métrica é simulada ou importada sem conexão.</p>
+      <div class="kv"><span>Investimento registrado</span><b>${money(totals.invested, "BRL")}</b></div>
+      <div class="kv"><span>Faturamento registrado</span><b>${money(totals.revenue, "BRL")}</b></div>
+      <div class="kv"><span>Vendas registradas</span><b>${totals.sales}</b></div>
+      <div class="kv"><span>ROI registrado</span><b>${roi === null ? "—" : `${roi.toFixed(0)}%`}</b></div>
+      <div class="kv"><span>Oportunidades com números</span><b>${withNumbers} de ${state.opportunities.length}</b></div>
+      <h3 style="margin-top:14px">Google Ads (tempo real)</h3>
+      <div class="kv"><span>Status</span><b>Não conectado</b></div>
+      <p class="muted small">As métricas em tempo real dependem dos segredos do Google Ads no backend (GOOGLE_ADS_CLIENT_ID, GOOGLE_ADS_CLIENT_SECRET e GOOGLE_ADS_REFRESH_TOKEN), ainda não configurados. Sem eles, CPC, EPC, impressões e cliques não são mostrados. Use o botão abaixo para conferir o status no backend.</p>
+      <div class="toolbar"><button class="btn secondary" type="button" id="adsStatusButton">Verificar status no backend</button></div>
+      <p id="adsStatusResult" class="muted small"></p>
+    </section>`;
+}
+
 function renderReports() {
   const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
   const activity = state.activity.map((item) => `<div class="kv"><span>${esc(item.text)}</span><small class="muted">${new Date(item.at).toLocaleString("pt-BR")}</small></div>`).join("");
@@ -310,6 +434,7 @@ function renderReports() {
       <article class="card"><h3>Operação</h3><div class="kv"><span>Investigações</span><b>${state.hunts.length}</b></div><div class="kv"><span>Oportunidades</span><b>${state.opportunities.length}</b></div><div class="kv"><span>Autorizadas por escrito</span><b>${authorized}</b></div><div class="kv"><span>Campanhas pausadas</span><b>${state.campaigns.length}</b></div><div class="kv"><span>Presells</span><b>${state.presells.length}</b></div></article>
       <article class="card"><h3>Backup local</h3><p class="muted small">Exporte seus registros em JSON ou importe um backup anterior. Guarde o arquivo em local seguro.</p><div class="toolbar"><button class="btn" id="exportButton">Exportar JSON</button><label class="btn secondary" for="importFile">Importar JSON</label><input id="importFile" type="file" accept="application/json" hidden></div></article>
     </section>
+    ${renderMetricsPanel()}
     <section class="panel" style="margin-top:12px">
       <h2>Integração com backend original</h2>
       <p class="muted small">Informe apenas a URL pública HTTPS da futura API. Não cole senhas, tokens ou chaves privadas neste aplicativo.</p>
@@ -437,7 +562,7 @@ function bindViewEvents() {
   }));
 
   const opportunityForm = document.getElementById("opportunityForm");
-  opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("opportunities", formData(opportunityForm), "Oportunidade salva."); });
+  opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(opportunityForm); data.isMainFocus = Boolean(data.isMainFocus); if (data.isMainFocus) state.opportunities.forEach((item) => { item.isMainFocus = false; }); addRecord("opportunities", data, "Oportunidade salva."); });
   document.querySelectorAll("[data-create-campaign]").forEach((button) => button.addEventListener("click", () => {
     const opportunity = state.opportunities.find((item) => item.id === button.dataset.createCampaign);
     if (!opportunity) return;
@@ -486,6 +611,33 @@ function bindViewEvents() {
     event.preventDefault();
     const data = formData(presellForm);
     addRecord("presells", { ...data, disclosure: Boolean(data.disclosure), linksChecked: Boolean(data.linksChecked) }, "Presell salva.");
+  });
+  const generatePresellDraft = (opportunityId) => {
+    const opportunity = state.opportunities.find((item) => item.id === opportunityId);
+    if (!opportunity) { toast("Oportunidade não encontrada."); return; }
+    addRecord("presells", buildPresellDraft(opportunity), "Rascunho de presell gerado a partir da oportunidade. Revise antes de publicar.");
+  };
+  document.getElementById("presellGeneratorForm")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    generatePresellDraft(formData(event.target).opportunityId);
+  });
+  document.querySelectorAll("[data-generate-presell]").forEach((button) => button.addEventListener("click", () => {
+    generatePresellDraft(button.dataset.generatePresell);
+    go("presell");
+  }));
+  document.getElementById("adsStatusButton")?.addEventListener("click", async () => {
+    const result = document.getElementById("adsStatusResult");
+    const base = state.settings.backendUrl;
+    if (!base) { result.textContent = "Salve primeiro a URL HTTPS da API em Relatórios."; return; }
+    result.textContent = "Consultando status no backend…";
+    try {
+      const response = await fetch(`${base}/api/google-ads/status`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { result.textContent = `Backend respondeu com status ${response.status}. Google Ads continua não conectado.`; return; }
+      result.textContent = data.configured ? "Google Ads configurado no backend." : `Google Ads não conectado. Faltando no backend: ${(data.missing || []).join(", ") || "verificação indisponível"}.`;
+    } catch {
+      result.textContent = "Não foi possível alcançar o backend. Google Ads continua não conectado.";
+    }
   });
 
   const flookTaskForm = document.getElementById("flookTaskForm");
