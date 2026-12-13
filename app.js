@@ -539,6 +539,235 @@ function validateCampaignLocal(item) {
   return errors;
 }
 
+// ---------- Painel Executivo ↔ backend Worker (v21) ----------
+// O backend (Worker) já persiste os resultados da pesquisa automática
+// (cron 11:00 e 23:00 UTC = 08:00 e 20:00 BRT) e expõe GET
+// /api/hunter/results (público, só leitura). O frontend busca esses
+// resultados ao abrir o Painel Executivo ou o Global Hunter e prefere
+// os dados do backend quando disponíveis. Os dados ficam só nesta
+// sessão, na variável backendHunter abaixo — NUNCA vão para o
+// localStorage (state é persistido por saveState, então guardar aqui
+// faria o backend parecer dado local). Sem backend, tudo continua
+// local — nenhum número é inventado e a tela não quebra.
+const HUNTER_CRON = "0 11,23 * * *";
+const HUNTER_CRON_HOURS_UTC = [11, 23];
+const BACKEND_HUNTER_CACHE_MS = 5 * 60 * 1000;
+let backendHunter = { status: "unknown", fetchedAt: null, lastSearchAt: null, nextSearchAt: null, cron: HUNTER_CRON, results: [], history: [], radar: null, error: null, httpStatus: null };
+let backendHunterLoading = false;
+let backendHunterLoadedAt = 0;
+let backendHunterLastAttemptAt = 0;
+
+// Próximo slot do cron (11:00 ou 23:00 UTC = 08:00 ou 20:00 BRT) após
+// a data dada. Pura e testável; espelha hunterNextSearchAt do Worker
+// (o slot precisa ser ESTRITAMENTE após a data — se a data cai em cima
+// do slot, vale o próximo).
+function hunterNextCronSlot(fromDate) {
+  const from = fromDate instanceof Date ? fromDate : new Date(fromDate || Date.now());
+  for (const h of HUNTER_CRON_HOURS_UTC) {
+    const d = new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate(), h, 0, 0));
+    if (d.getTime() > from.getTime()) return d;
+  }
+  return new Date(Date.UTC(from.getUTCFullYear(), from.getUTCMonth(), from.getUTCDate() + 1, HUNTER_CRON_HOURS_UTC[0], 0, 0));
+}
+// Data/hora em BRT (America/Sao_Paulo), explícita — igual ao fuso do usuário.
+function formatBRT(date) {
+  const d = date instanceof Date ? date : new Date(date);
+  if (Number.isNaN(d.getTime())) return "—";
+  return d.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
+}
+
+// Mescla resultados do backend com os locais, sem duplicar:
+// chave = produto + produtor + data do lançamento (mesma regra do
+// hunterPersistKey do Worker). Em conflito, o backend vence.
+function hunterMergeResults(backendResults, localResults) {
+  const key = (r) => [String(r.name || "").toLowerCase(), String(r.producer || "").toLowerCase(), String(r.launchDate || "").slice(0, 10)].join("|");
+  const seen = new Set();
+  const out = [];
+  for (const r of Array.isArray(backendResults) ? backendResults : []) { const k = key(r); if (!seen.has(k)) { seen.add(k); out.push(r); } }
+  for (const r of Array.isArray(localResults) ? localResults : []) { const k = key(r); if (!seen.has(k)) { seen.add(k); out.push(r); } }
+  return out;
+}
+
+// Dados efetivos do Hunter: backend quando status ok, senão só local.
+// source: "backend" | "local". Campanhas prontas continuam locais.
+function hunterEffectiveData() {
+  const localResults = state.hunterResults || [];
+  const localSearches = state.hunterSearches || [];
+  if (backendHunter.status === "ok") {
+    const backendResults = Array.isArray(backendHunter.results) ? backendHunter.results : [];
+    const backendHistory = Array.isArray(backendHunter.history) ? backendHunter.history : [];
+    const results = hunterMergeResults(backendResults, localResults);
+    // Histórico: backend primeiro; pesquisas manuais deste aparelho que
+    // ainda não estão no backend entram sem duplicar (mesmo searchedAt).
+    const seenAt = new Set(backendHistory.map((s) => s.searchedAt));
+    const searches = [...backendHistory, ...localSearches.filter((s) => !seenAt.has(s.searchedAt))]
+      .sort((a, b) => new Date(b.searchedAt) - new Date(a.searchedAt));
+    const lastSearchAt = searches.length ? searches[0].searchedAt : (backendHunter.lastSearchAt || null);
+    const nextSearchAt = backendHunter.nextSearchAt || hunterNextCronSlot(lastSearchAt ? new Date(lastSearchAt) : new Date()).toISOString();
+    return { source: "backend", results, searches, lastSearchAt, nextSearchAt, backendCount: backendResults.length, localExtraCount: results.length - backendResults.length, lastSearch: searches[0] || null };
+  }
+  const lastSearchAt = (localSearches[0] && localSearches[0].searchedAt) || null;
+  const nextSearchAt = hunterNextCronSlot(lastSearchAt ? new Date(lastSearchAt) : new Date()).toISOString();
+  return { source: "local", results: localResults, searches: localSearches, lastSearchAt, nextSearchAt, backendCount: 0, localExtraCount: localResults.length, lastSearch: localSearches[0] || null };
+}
+
+// Busca GET /api/hunter/results no Worker (mesma base de
+// /api/google-ads/status: state.settings.backendUrl). Só leitura, sem
+// chave, timeout de 15 s. Falha (404/503/rede/timeout) NÃO quebra a
+// tela: marca unavailable e o painel segue com os dados locais.
+// Re-renderiza a rota atual ao concluir. Limitada a 1 tentativa a cada
+// 5 minutos (force=true ignora o limite — uso manual).
+async function loadBackendHunter(force = false) {
+  const base = (state.settings.backendUrl || "").replace(/\/$/, "");
+  if (!base) {
+    backendHunter = { ...backendHunter, status: "unavailable", error: "URL do backend não configurada" };
+    return backendHunter;
+  }
+  if (backendHunterLoading) return backendHunter;
+  if (!force && Date.now() - backendHunterLastAttemptAt < BACKEND_HUNTER_CACHE_MS) return backendHunter;
+  backendHunterLoading = true;
+  backendHunterLastAttemptAt = Date.now();
+  try {
+    const response = await fetchWithTimeout(`${base}/api/hunter/results`, {}, 15000);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      backendHunter = { status: "unavailable", fetchedAt: new Date().toISOString(), lastSearchAt: null, nextSearchAt: null, cron: HUNTER_CRON, results: [], history: [], radar: null, error: data.error || `HTTP ${response.status}`, httpStatus: response.status };
+    } else {
+      // O radar já vem dentro de /results; não há fetch extra a /radar.
+      backendHunter = { status: "ok", fetchedAt: new Date().toISOString(), lastSearchAt: data.lastSearchAt || null, nextSearchAt: data.nextSearchAt || null, cron: data.cron || HUNTER_CRON, results: Array.isArray(data.results) ? data.results : [], history: Array.isArray(data.history) ? data.history : [], radar: data.radar || null, error: null, httpStatus: 200, message: data.message || "" };
+      backendHunterLoadedAt = Date.now();
+    }
+  } catch (error) {
+    backendHunter = { status: "unavailable", fetchedAt: new Date().toISOString(), lastSearchAt: null, nextSearchAt: null, cron: HUNTER_CRON, results: [], history: [], radar: null, error: fetchErrorMessage(error, "Não foi possível alcançar o backend"), httpStatus: null };
+  } finally {
+    backendHunterLoading = false;
+  }
+  if (["executive", "hunter"].includes(currentRoute())) render();
+  return backendHunter;
+}
+
+// Aviso honesto quando o backend não devolve os resultados. Texto
+// exato para 404/503; rede/timeout tem variante própria (sem HTTP).
+function backendHunterWarning() {
+  if (backendHunter.status !== "unavailable") return "";
+  const s = backendHunter.httpStatus;
+  if (s === 404) return "Backend ainda não tem os resultados da pesquisa automática (HTTP 404) — mostrando só os dados locais deste aparelho; nenhum dado foi inventado. Cron configurado para 08:00 e 20:00 BRT, mas o Worker ao vivo ainda não tem o endpoint (deploy pendente).";
+  if (s === 503) return "Backend ainda não tem os resultados da pesquisa automática (HTTP 503) — mostrando só os dados locais deste aparelho; nenhum dado foi inventado. O Worker respondeu, mas o banco de resultados (KV) ainda não está configurado.";
+  if (s) return `Backend ainda não tem os resultados da pesquisa automática (HTTP ${s}) — mostrando só os dados locais deste aparelho; nenhum dado foi inventado.`;
+  return "Não foi possível alcançar o backend (erro de rede ou tempo esgotado) — mostrando só os dados locais deste aparelho; nenhum dado foi inventado.";
+}
+
+// Linha única da próxima pesquisa, usada pelo Painel Executivo e pelo
+// Hunter: próximo slot 08:00 ou 20:00 BRT após a última pesquisa
+// (ou após agora, sem pesquisa anterior). Nunca "última + 24h" e nunca
+// "não agendada; a pesquisa é manual".
+function hunterNextSearchText() {
+  const next = hunterNextSearch();
+  if (!next) return "Próxima pesquisa automática: não calculada — cron 08:00 e 20:00 BRT.";
+  return `Próxima pesquisa automática: ${formatBRT(next)} (cron 08:00 e 20:00 BRT — ativo após o deploy do Worker)`;
+}
+
+// ---------- Painel Executivo — resumo do Hunter automático ----------
+// Prefere os dados do backend (pesquisa automática do Worker) quando
+// disponíveis; senão, deriva tudo dos registros locais
+// (state.hunterResults, state.hunterSearches, state.opportunities,
+// state.campaigns). Nenhum número é inventado: sem pesquisa, os
+// contadores mostram 0 com o motivo. "Descobertas hoje" = ofertas novas
+// nas pesquisas feitas hoje (soma do newCount das pesquisas do dia);
+// "próxima pesquisa" = próximo slot do cron 08:00/20:00 BRT após a
+// última pesquisa. Campanhas prontas continuam 100% locais.
+function hunterSearchesToday() {
+  const today = new Date().toDateString();
+  return hunterEffectiveData().searches.filter((s) => s.searchedAt && new Date(s.searchedAt).toDateString() === today);
+}
+function hunterNextSearch() {
+  // Unificado com o cron real do Worker: próximo slot 08:00 ou 20:00 BRT
+  // (11:00/23:00 UTC) após a última pesquisa. Prefere o nextSearchAt
+  // calculado pelo backend quando disponível; sem backend, calcula com
+  // a mesma regra (hunterNextCronSlot). Sempre retorna uma data.
+  const data = hunterEffectiveData();
+  return data.nextSearchAt ? new Date(data.nextSearchAt) : null;
+}
+function hunterBestOffers(limit = 5, results) {
+  const list = results || hunterEffectiveData().results;
+  const saleValue = (r) => (r.price != null && r.commissionPct != null ? Number(r.price) * Number(r.commissionPct) / 100 : 0);
+  return list.filter((r) => r.classification === "B").sort((a, b) => saleValue(b) - saleValue(a)).slice(0, limit);
+}
+function hunterUpcoming(days = 7, results) {
+  const list = results || hunterEffectiveData().results;
+  const now = Date.now();
+  // DESCARTADO (adulto/cassino/apostas) não é lançamento a acompanhar.
+  return list.filter((r) => r.classification !== "DESCARTADO" && r.launchDate && new Date(r.launchDate).getTime() >= now && new Date(r.launchDate).getTime() - now <= days * 864e5).sort((a, b) => new Date(a.launchDate) - new Date(b.launchDate));
+}
+function executiveReadyCampaigns() {
+  // Pronta para aprovação = campanha com aprovação local registrada E
+  // oportunidade com autorização escrita confirmada. Sem autorização
+  // escrita, nenhuma campanha está pronta — por construção, hoje é 0.
+  return state.campaigns.filter((c) => {
+    if (!c.humanApproved) return false;
+    const opp = state.opportunities.find((o) => o.id === c.opportunityId);
+    return opp && opp.authorization === "Autorização escrita confirmada";
+  });
+}
+function executiveBlockedCount(results) {
+  const list = results || hunterEffectiveData().results;
+  const hunterBlocked = list.filter((r) => r.authorization !== "Autorização escrita confirmada").length;
+  const oppBlocked = state.opportunities.filter((o) => o.authorization !== "Autorização escrita confirmada").length;
+  return { hunterBlocked, oppBlocked, total: hunterBlocked + oppBlocked };
+}
+function renderExecutiveHunter() {
+  const data = hunterEffectiveData();
+  const results = data.results;
+  const searches = data.searches;
+  const lastSearch = data.lastSearch;
+  const backendOk = data.source === "backend";
+  const todaySearches = hunterSearchesToday();
+  const discoveredToday = todaySearches.reduce((acc, s) => acc + (Number(s.newCount) || 0), 0);
+  const best = hunterBestOffers(5, results);
+  const upcoming = hunterUpcoming(7, results);
+  const blocked = executiveBlockedCount(results);
+  const ready = executiveReadyCampaigns();
+  const next = hunterNextSearch();
+  const failedSources = lastSearch ? (lastSearch.sources || []).filter((s) => s.status === "failed") : [];
+  const history = searches.slice(0, 5);
+  const warning = backendHunterWarning();
+  const sourceLine = backendOk
+    ? `Fonte: <b>Dados do backend (pesquisa automática)</b> — atualizado às ${backendHunter.fetchedAt ? formatBRT(backendHunter.fetchedAt) : "—"} · ${data.backendCount} resultado(s) no backend${data.localExtraCount ? ` + ${data.localExtraCount} registro(s) só local(is)` : ""}.`
+    : `Fonte: <b>Dados locais deste aparelho</b> — o backend ainda não devolveu os resultados da pesquisa automática.`;
+  return `<section class="panel" style="margin-top:18px">
+    <p class="eyebrow">PAINEL EXECUTIVO — HUNTER AUTOMÁTICO</p>
+    <h2>Resumo da pesquisa de lançamentos</h2>
+    <p class="muted small">${sourceLine} Sem pesquisa, os contadores mostram 0 — nada é inventado.</p>
+    ${warning ? `<div class="notice"><div class="notice-icon">!</div><div><b>Backend sem os resultados da pesquisa automática</b><p>${esc(warning)}</p></div></div>` : ""}
+    ${backendHunterLoading ? `<p class="muted small">Consultando o backend…</p>` : ""}
+    <div class="metrics">
+      <article class="metric"><span>Oportunidades descobertas hoje</span><strong>${discoveredToday}</strong><small>${todaySearches.length ? `${todaySearches.length} pesquisa(s) hoje` : "Nenhuma pesquisa feita hoje"}</small></article>
+      <article class="metric"><span>Novas ofertas encontradas</span><strong>${lastSearch ? lastSearch.newCount : 0}</strong><small>${lastSearch ? `${lastSearch.total} encontrada(s) na última pesquisa` : "Nenhuma pesquisa feita ainda"}</small></article>
+      <article class="metric"><span>Melhores ofertas (classe B)</span><strong>${best.length}</strong><small>Preço e comissão confirmados</small></article>
+      <article class="metric"><span>Lançamentos próximos (7 dias)</span><strong>${upcoming.length}</strong><small>${upcoming.slice(0, 2).map((r) => esc(r.name)).join(" · ") || "Nenhum nos próximos 7 dias"}</small></article>
+      <article class="metric"><span>Ofertas bloqueadas — sem autorização</span><strong>${blocked.total}</strong><small>${blocked.hunterBlocked} da pesquisa · ${blocked.oppBlocked} em Oportunidades</small></article>
+      <article class="metric"><span>Campanhas prontas para aprovação</span><strong>${ready.length}</strong><small>${state.campaigns.length} pausada(s) no total — nenhuma pronta sem autorização escrita</small></article>
+    </div>
+    <div class="kv"><span>Última pesquisa</span><b>${lastSearch ? `${formatBRT(lastSearch.searchedAt)}${backendOk ? " (backend — pesquisa automática)" : " (neste aparelho)"}` : (backendOk ? "Nenhuma pesquisa automática persistida no backend ainda" : "Nenhuma pesquisa automática feita ainda neste aparelho")}</b></div>
+    <div class="kv"><span>Próxima pesquisa</span><b>${next ? hunterNextSearchText() : "Próxima pesquisa automática: não calculada — cron 08:00 e 20:00 BRT."}</b></div>
+    ${failedSources.length ? `<div class="notice"><div class="notice-icon">!</div><div><b>Fontes com falha na última pesquisa</b><p>${failedSources.map((s) => `${esc(s.name)} (${esc(s.reason || "erro")})`).join("; ")} — resultados dessas fontes não entraram; nenhum dado foi inventado.</p></div></div>` : ""}
+    <h3>Melhores ofertas classificadas</h3>
+    <p class="muted small">${backendOk ? "Dados do backend (pesquisa automática)." : "Dados locais deste aparelho."}</p>
+    ${best.length ? best.map((r) => `<div class="kv"><span>${esc(r.name)}</span><b>${r.price != null ? money(r.price) : "Preço não confirmado"} · ${r.commissionPct != null ? `${esc(r.commissionPct)}%` : "comissão não confirmada"} · classe B</b></div>`).join("") : `<p class="muted small">Nenhuma oferta classe B encontrada ainda. Faça uma pesquisa no Global Hunter.</p>`}
+    <h3>Lançamentos próximos</h3>
+    <p class="muted small">${backendOk ? "Dados do backend (pesquisa automática)." : "Dados locais deste aparelho."}</p>
+    ${upcoming.length ? upcoming.map((r) => `<div class="kv"><span>${esc(r.name)}</span><b>${formatBRT(r.launchDate)}</b></div>`).join("") : `<p class="muted small">Nenhum lançamento nos próximos 7 dias entre os resultados da pesquisa.</p>`}
+    <h3>Ofertas bloqueadas por falta de autorização</h3>
+    <p class="muted small">${blocked.total ? `${blocked.total} oferta(s) sem autorização escrita de tráfego pago (${blocked.hunterBlocked} da pesquisa + ${blocked.oppBlocked} em Oportunidades). Nenhuma pode virar campanha enviada — aguardar autorização escrita do produtor.` : "Nenhuma oferta registrada ainda."}</p>
+    <h3>Campanhas prontas para aprovação</h3>
+    <p class="muted small">${ready.length ? `${ready.length} campanha(s) pronta(s) para aprovação.` : `0 campanhas prontas — nenhuma oferta tem autorização escrita confirmada, então nenhum rascunho pode ser enviado. ${state.campaigns.length} campanha(s) pausada(s) aguardando autorização.`} Dados locais deste aparelho.</p>
+    <h3>Histórico das pesquisas automáticas</h3>
+    <p class="muted small">${backendOk ? "Histórico do backend (pesquisa automática)." : "Histórico local deste aparelho."}</p>
+    ${history.length ? history.map((s) => `<div class="kv"><span>${formatBRT(s.searchedAt)}</span><b>${s.total} encontrada(s) · ${s.newCount} nova(s)${(s.sources || []).some((src) => src.status === "failed") ? ` · ${(s.sources || []).filter((src) => src.status === "failed").length} fonte(s) com falha` : ""}</b></div>`).join("") : `<p class="muted small">Nenhuma pesquisa automática feita ainda neste aparelho.</p>`}
+    <div class="toolbar"><button class="btn" data-go="hunter">Abrir Global Hunter</button><button class="btn secondary" data-go="opportunities">Ver Oportunidades</button><button class="btn secondary" data-go="campaigns">Ver Campanhas pausadas</button></div>
+  </section>`;
+}
+
 function renderExecutive() {
   const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
   const pending = state.opportunities.length - authorized;
@@ -559,6 +788,7 @@ function renderExecutive() {
       <article class="metric"><span>Retorno registrado</span><strong>${roi === null ? "—" : `${roi.toFixed(0)}%`}</strong><small>${money(totals.revenue, "BRL")} faturados · ${totals.sales} vendas · ${money(totals.invested, "BRL")} investidos</small></article>
     </section>
     <section class="notice"><div class="notice-icon">✓</div><div><b>Controle humano ativo</b><p>Campanhas permanecem pausadas. Este aplicativo não ativa anúncios, não gasta dinheiro e não altera sua conta Google Ads.</p></div></section>
+    ${renderExecutiveHunter()}
     <div class="section-head"><div><p class="eyebrow">ÁREAS DE TRABALHO</p><h2>Seu painel</h2></div><span class="pill">${pending} aguardando autorização</span></div>
     <section class="modules">
       ${moduleCard("hunter", "◎", "Global Hunter", "Pesquisa internacional")}
@@ -613,12 +843,17 @@ function renderIntelligence(){
 }
 
 function renderHunterAutoSearch() {
-  const results = state.hunterResults || [];
-  const filtered = hunterFilteredResults();
+  const data = hunterEffectiveData();
+  const results = data.results;
+  const backendOk = data.source === "backend";
+  const warning = backendHunterWarning();
+  const filtered = hunterFilteredResults(results);
   const now = Date.now();
   const upcoming = results.filter((r) => r.launchDate && new Date(r.launchDate).getTime() >= now && new Date(r.launchDate).getTime() - now <= 7 * 864e5).sort((a, b) => new Date(a.launchDate) - new Date(b.launchDate));
   const best = results.filter((r) => r.classification === "B");
-  const lastSearch = (state.hunterSearches || [])[0];
+  const lastSearch = data.lastSearch;
+  const nextSearch = hunterNextSearch();
+  const lastSources = lastSearch ? (lastSearch.sources || []) : [];
   const countries = [...new Set(results.map((r) => r.country).filter(Boolean))];
   const languages = [...new Set(results.map((r) => r.language).filter(Boolean))];
   const categories = [...new Set(results.map((r) => r.category).filter(Boolean))];
@@ -643,20 +878,28 @@ function renderHunterAutoSearch() {
       <div class="actions">${saved ? `<span class="badge">Já salva em Oportunidades</span><button class="btn secondary" data-generate-campaign-hunter="${esc(key)}">Gerar campanha completa (rascunho)</button>` : `<button class="btn secondary" data-save-hunter-result="${esc(key)}">Salvar como oportunidade</button><button class="btn secondary" data-generate-campaign-hunter="${esc(key)}">Salvar e gerar campanha (rascunho)</button>`}</div>
     </article>`;
   }).join("");
-  const history = (state.hunterSearches || []).map((s) => `
+  const history = data.searches.map((s) => `
     <article class="card record">
-      <div class="record-head"><div><h3>Pesquisa de ${new Date(s.searchedAt).toLocaleString("pt-BR")}</h3><p class="muted small">${s.total} encontrada(s) · ${s.newCount} nova(s)</p></div></div>
+      <div class="record-head"><div><h3>Pesquisa de ${formatBRT(s.searchedAt)}</h3><p class="muted small">${s.total} encontrada(s) · ${s.newCount} nova(s)</p></div></div>
       ${(s.sources || []).map((src) => `<div class="kv"><span>${esc(src.name)}</span><b>${src.status === "ok" ? `${src.count} resultado(s)` : src.status === "failed" ? `Falhou — ${esc(src.reason || "erro")}` : `Não consultada — ${esc(src.reason || "")}`}</b></div>`).join("")}
     </article>`).join("");
   return `<section class="panel" style="margin-top:18px">
     <p class="eyebrow">PESQUISA AUTOMÁTICA</p>
     <h2>Pesquisar lançamentos agora</h2>
     <p class="muted small">Busca nas fontes públicas — Muncheye, SureFire Launch, CBSnooper (ClickBank) e Affiliate.wiki — sem login e sem burlar nada. WarriorPlus, ClickBank e Digistore24 exigem conta e <b>não são consultados</b>; JVZoo e OfferVault não têm lista pública. Comissão e autorização de PPC só entram quando comprovadas na fonte; o resto fica como <b>NÃO CONFIRMADO</b>. Nenhuma campanha é criada.</p>
+    <p class="muted small">${backendOk ? `Fonte: <b>Dados do backend (pesquisa automática)</b> — atualizado às ${backendHunter.fetchedAt ? formatBRT(backendHunter.fetchedAt) : "—"} · ${data.backendCount} resultado(s) no backend${data.localExtraCount ? ` + ${data.localExtraCount} registro(s) só local(is)` : ""}.` : "Fonte: <b>Dados locais deste aparelho</b> — o backend ainda não devolveu os resultados da pesquisa automática."}</p>
+    ${warning ? `<div class="notice"><div class="notice-icon">!</div><div><b>Backend sem os resultados da pesquisa automática</b><p>${esc(warning)}</p></div></div>` : ""}
+    ${backendHunterLoading ? `<p class="muted small">Consultando o backend…</p>` : ""}
     <div class="toolbar">
       <button class="btn" id="hunterSearchButton" style="flex:1;min-width:220px;padding:14px" ${hunterSearching ? "disabled" : ""}>${hunterSearching ? "PESQUISANDO…" : "PESQUISAR LANÇAMENTOS AGORA"}</button>
       <button class="btn secondary" id="hunterRefreshButton" ${hunterSearching ? "disabled" : ""}>Atualizar pesquisa</button>
+      <button class="btn secondary" id="hunterBackendRefreshButton" ${hunterSearching ? "disabled" : ""}>Atualizar dados do backend</button>
     </div>
-    <p id="hunterSearchStatus" class="muted small">${hunterSearching ? "Pesquisando… consultando Muncheye, SureFire Launch, CBSnooper e Affiliate.wiki. Pode levar até 1 minuto." : esc(hunterSearchMessage || (lastSearch ? `Última pesquisa: ${new Date(lastSearch.searchedAt).toLocaleString("pt-BR")} — ${lastSearch.total} resultado(s).` : "Nenhuma pesquisa automática feita ainda neste aparelho."))}</p>
+    <p id="hunterSearchStatus" class="muted small">${hunterSearching ? "Pesquisando… consultando Muncheye, SureFire Launch, CBSnooper e Affiliate.wiki. Pode levar até 1 minuto." : esc(hunterSearchMessage || (lastSearch ? `Última pesquisa: ${formatBRT(lastSearch.searchedAt)} — ${lastSearch.total} resultado(s).` : "Nenhuma pesquisa automática feita ainda neste aparelho."))}</p>
+    ${hunterSearching ? `<div class="hunter-progress" role="progressbar" aria-label="Pesquisando lançamentos"><i></i></div>` : ""}
+    <div class="kv"><span>Última pesquisa</span><b>${lastSearch ? `${formatBRT(lastSearch.searchedAt)}${backendOk ? " (backend — pesquisa automática)" : " (neste aparelho)"}` : "Nenhuma pesquisa feita ainda"}</b></div>
+    <div class="kv"><span>Próxima pesquisa</span><b>${nextSearch ? hunterNextSearchText() : "Próxima pesquisa automática: não calculada — cron 08:00 e 20:00 BRT."}</b></div>
+    ${lastSources.length ? `<h3>Fontes da última pesquisa</h3>${lastSources.map((src) => `<div class="kv"><span>${esc(src.name)}</span><b>${src.status === "ok" ? `${src.count} resultado(s)` : src.status === "failed" ? `Falhou — ${esc(src.reason || "erro")}` : `Não consultada — ${esc(src.reason || "")}`}</b></div>`).join("")}` : ""}
     ${results.length ? `
     <div class="metrics">
       <article class="metric"><span>Oportunidades encontradas</span><strong>${results.length}</strong><small>${lastSearch ? `${lastSearch.newCount} nova(s) na última pesquisa` : ""}</small></article>
@@ -672,7 +915,7 @@ function renderHunterAutoSearch() {
     <div class="section-head"><h3>Resultados da pesquisa</h3><span class="pill">${filtered.length} de ${results.length} registros</span></div>
     <div class="toolbar"><button class="btn" id="hunterSaveAllButton">Salvar todas as válidas em Oportunidades</button></div>
     <section class="grid">${cards || empty("Nenhum resultado com estes filtros", "Limpe os filtros para ver todos os resultados da pesquisa.")}</section>` : ""}
-    ${history ? `<div class="section-head"><h3>Histórico de pesquisas</h3><span class="pill">${state.hunterSearches.length} pesquisa(s)</span></div><section class="grid">${history}</section>` : ""}
+    ${history ? `<div class="section-head"><h3>Histórico de pesquisas</h3><span class="pill">${data.searches.length} pesquisa(s)${backendOk ? " · backend" : " · local"}</span></div><section class="grid">${history}</section>` : ""}
   </section>`;
 }
 
@@ -744,8 +987,15 @@ function hunterResultToOpportunity(r) {
 function hunterAlreadySaved(r) {
   return state.opportunities.some((o) => o.hunterResultId === (r.id || hunterResultKey(r)) || (o.name === r.name && o.producer === (r.producer || "")));
 }
-function hunterFilteredResults() {
-  return (state.hunterResults || []).filter((r) =>
+function hunterFindResult(resultId) {
+  // Busca nos resultados efetivos (backend mesclado com local), não só
+  // nos locais — um resultado que só existe no backend também pode ser
+  // salvo como oportunidade ou virar rascunho de campanha pausada.
+  return hunterEffectiveData().results.find((item) => (item.id || hunterResultKey(item)) === resultId);
+}
+function hunterFilteredResults(results) {
+  const list = results || hunterEffectiveData().results;
+  return list.filter((r) =>
     (!hunterFilters.country || r.country === hunterFilters.country) &&
     (!hunterFilters.language || r.language === hunterFilters.language) &&
     (!hunterFilters.category || String(r.category || "").includes(hunterFilters.category)) &&
@@ -754,6 +1004,7 @@ function hunterFilteredResults() {
 async function runHunterSearch() {
   if (hunterSearching) return;
   hunterSearching = true;
+  render(); // mostra o indicador de andamento e desabilita os botões
   const btn = document.getElementById("hunterSearchButton");
   if (btn) btn.disabled = true;
   const refreshBtn = document.getElementById("hunterRefreshButton");
@@ -765,7 +1016,7 @@ async function runHunterSearch() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       hunterSearchMessage = response.status === 404
-        ? "Backend ainda não tem a pesquisa automática (endpoint /api/hunter/search não encontrado). Publique o Worker atualizado — nenhum dado foi inventado."
+        ? "Pesquisa automática ainda não disponível no backend — nenhum dado inventado (endpoint /api/hunter/search não encontrado; publique o Worker atualizado)."
         : `A pesquisa falhou (status ${response.status}). Nenhum resultado foi inventado; os resultados anteriores foram mantidos.`;
     } else {
       const prevKeys = new Set((state.hunterResults || []).map(hunterResultKey));
@@ -791,7 +1042,7 @@ async function runHunterSearch() {
   }
 }
 function hunterSaveResult(resultId) {
-  const r = (state.hunterResults || []).find((item) => (item.id || hunterResultKey(item)) === resultId);
+  const r = hunterFindResult(resultId);
   if (!r) { toast("Resultado não encontrado."); return; }
   if (r.classification === "DESCARTADO") { toast("Resultado descartado pela pesquisa; não foi salvo como oportunidade."); return; }
   if (hunterAlreadySaved(r)) { toast("Esta oportunidade já está salva."); go("opportunities"); return; }
@@ -799,7 +1050,7 @@ function hunterSaveResult(resultId) {
   go("opportunities");
 }
 function hunterSaveAllValid() {
-  const valid = (state.hunterResults || []).filter((r) => r.classification !== "DESCARTADO" && !hunterAlreadySaved(r));
+  const valid = hunterEffectiveData().results.filter((r) => r.classification !== "DESCARTADO" && !hunterAlreadySaved(r));
   if (!valid.length) { toast("Nenhum resultado válido novo para salvar."); return; }
   valid.forEach((r) => {
     state.opportunities.unshift({ id: uid(), createdAt: new Date().toISOString(), ...hunterResultToOpportunity(r) });
@@ -1305,6 +1556,10 @@ function render() {
   document.getElementById("connectionStatus").textContent = apiStatusConfigured ? "FLOOK INTEGRADO · API CONFIGURADA" : "FLOOK INTEGRADO · API NÃO CONECTADA — VERIFICAR STATUS";
   refreshApiStatus();
   bindViewEvents();
+  // Painel Executivo e Global Hunter preferem os dados do backend
+  // (GET /api/hunter/results); a busca é assíncrona, limitada a 1 vez
+  // a cada 5 minutos, e re-renderiza ao concluir. Falha não quebra nada.
+  if (route === "executive" || route === "hunter") loadBackendHunter();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
@@ -1337,6 +1592,7 @@ function bindViewEvents() {
   // salvar resultado individual e salvar todas as válidas (nunca DESCARTADO).
   document.getElementById("hunterSearchButton")?.addEventListener("click", runHunterSearch);
   document.getElementById("hunterRefreshButton")?.addEventListener("click", runHunterSearch);
+  document.getElementById("hunterBackendRefreshButton")?.addEventListener("click", () => loadBackendHunter(true));
   document.getElementById("hunterFilterForm")?.addEventListener("submit", (event) => { event.preventDefault(); hunterFilters = formData(event.target); render(); });
   document.getElementById("hunterFilterClear")?.addEventListener("click", () => { hunterFilters = { country: "", language: "", category: "", date: "" }; render(); });
   document.getElementById("hunterSaveAllButton")?.addEventListener("click", hunterSaveAllValid);
@@ -1367,7 +1623,7 @@ function bindViewEvents() {
   opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(opportunityForm); data.isMainFocus = Boolean(data.isMainFocus); if (data.isMainFocus) state.opportunities.forEach((item) => { item.isMainFocus = false; }); addRecord("opportunities", data, "Oportunidade salva."); });
   document.querySelectorAll("[data-generate-campaign]").forEach((button) => button.addEventListener("click", () => startCampaignWizard(button.dataset.generateCampaign)));
   document.querySelectorAll("[data-generate-campaign-hunter]").forEach((button) => button.addEventListener("click", () => {
-    const r = (state.hunterResults || []).find((item) => (item.id || hunterResultKey(item)) === button.dataset.generateCampaignHunter);
+    const r = hunterFindResult(button.dataset.generateCampaignHunter);
     if (!r) { toast("Resultado não encontrado."); return; }
     let opp = state.opportunities.find((o) => o.hunterResultId === (r.id || hunterResultKey(r)) || (o.name === r.name && o.producer === (r.producer || "")));
     if (!opp) {
