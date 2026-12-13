@@ -12,7 +12,7 @@ const emptyState = () => ({
   flookTasks: [],
   flookInbox: [],
   activity: [],
-  settings: { backendUrl: "https://karen-google-ads-api.laerciocopy03.workers.dev", wordpressUrl: "https://featuredproducts2.com" }
+  settings: { backendUrl: "https://karen-google-ads-api.laerciocopy03.workers.dev", wordpressUrl: "https://featuredproducts2.com", testBudgetCapUsd: 10 }
 });
 
 const COLLECTIONS = ["opportunities", "campaigns", "presells", "hunts", "producerEvents", "flookTasks", "flookInbox", "activity"];
@@ -38,6 +38,33 @@ function loadState() {
 }
 let state = loadState();
 
+// Teto de orçamento de teste (USD/dia). Padrão US$ 10/dia — o valor já usado
+// nas campanhas pausadas preparadas. Configurável em settings.testBudgetCapUsd;
+// valores inválidos voltam ao padrão. Não é valor de mercado: é um limite de
+// segurança local para testes, sem gastar nada.
+function testBudgetCap() {
+  const configured = Number(state.settings.testBudgetCapUsd);
+  return Number.isFinite(configured) && configured > 0 ? configured : 10;
+}
+
+// Timeout de 15 s em todas as chamadas ao backend/WordPress (AbortController).
+// Sem resposta nesse prazo, a ação falha com mensagem clara em vez de travar.
+async function fetchWithTimeout(url, options = {}, timeoutMs = 15000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (error) {
+    if (error && error.name === "AbortError") throw new Error("Tempo esgotado (15s) — o servidor não respondeu. Tente novamente.");
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+function fetchErrorMessage(error, fallback) {
+  return error && typeof error.message === "string" && error.message.startsWith("Tempo esgotado") ? error.message : fallback;
+}
+
 // Status da API: só "CONFIGURADA" após checagem real de /api/google-ads/status.
 // Por padrão (e sem confirmação do backend) mostra NÃO CONECTADA.
 let apiStatusConfigured = false;
@@ -48,7 +75,7 @@ async function refreshApiStatus() {
   if (Date.now() - apiStatusCheckedAt < 60000) return; // não martelar o backend a cada render
   apiStatusCheckedAt = Date.now();
   try {
-    const response = await fetch(`${base}/api/google-ads/status`);
+    const response = await fetchWithTimeout(`${base}/api/google-ads/status`);
     const data = await response.json().catch(() => ({}));
     apiStatusConfigured = response.ok && data.configured === true;
   } catch {
@@ -224,6 +251,14 @@ function renderHunter() {
 
 const producerEventCategories=["Workshop","Webinar","Masterclass","Live YouTube","Live Instagram","Curso/treinamento ao vivo","Lançamento de livro","Summit/congresso online","Evento gratuito","Evento pago","Lançamento de produto digital"];
 let producerEventFilters={country:"",language:"",category:"",date:""};
+// Busca simples nas listas de Oportunidades e Campanhas (texto livre, sem
+// diferenciar maiúsculas/minúsculas). O filtro vive só nesta sessão de tela.
+let opportunityFilter = "";
+let campaignFilter = "";
+function matchesFilterText(text, query) {
+  const q = String(query || "").trim().toLowerCase();
+  return !q || String(text || "").toLowerCase().includes(q);
+}
 function producerEventKey(item){return [item.producer,item.company,item.eventTitle,item.eventDate,item.officialUrl].map(v=>String(v||"").trim().toLowerCase()).join("|")}
 function producerEventClass(item){if(item.classification)return item.classification; if(item.eventTitle&&item.eventDate&&item.officialUrl&&item.affiliatePossibility==="Confirmada")return "A"; if(item.eventTitle&&item.officialUrl)return "B"; return "C"}
 function renderProducerRadar(){
@@ -251,8 +286,10 @@ function renderProducerRadar(){
 }
 
 function renderOpportunities() {
-  const items = [...state.opportunities]
-    .sort((a, b) => scoreOpportunity(b) - scoreOpportunity(a))
+  const filtered = [...state.opportunities]
+    .filter((item) => matchesFilterText([item.name, item.network, item.market, item.producer].join(" "), opportunityFilter))
+    .sort((a, b) => scoreOpportunity(b) - scoreOpportunity(a));
+  const items = filtered
     .map((item) => {
       const score = scoreOpportunity(item);
       const commissionValue = hasEvidenceNumber(item.price) && hasEvidenceNumber(item.commission) ? Number(item.price) * Number(item.commission) / 100 : "";
@@ -334,8 +371,9 @@ function renderOpportunities() {
       <label>Observações<textarea name="notes" placeholder="Regras de marca, direct linking, presell, países e riscos."></textarea></label>
       <button class="btn">Salvar oportunidade</button>
     </form>
-    <div class="section-head"><h2>Ofertas cadastradas</h2><span class="pill">${state.opportunities.length} registros</span></div>
-    <section class="grid">${items || empty("Nenhuma oferta cadastrada", "Nenhum dado fictício foi inserido. Cadastre uma oferta verificada acima.")}</section>${renderProducerHub()}`;
+    <form id="opportunityFilterForm" class="toolbar" style="margin-top:12px"><input name="q" type="search" placeholder="Buscar por nome, rede, mercado ou produtor" value="${esc(opportunityFilter)}" aria-label="Buscar oportunidades" style="flex:1;min-width:180px"><button class="btn secondary">Buscar</button>${opportunityFilter ? `<button class="btn secondary" type="button" id="opportunityFilterClear">Limpar</button>` : ""}</form>
+    <div class="section-head"><h2>Ofertas cadastradas</h2><span class="pill">${filtered.length} de ${state.opportunities.length} registros</span></div>
+    <section class="grid">${items || empty("Nenhuma oferta cadastrada", "Nenhum dado fictício foi inserido. Cadastre uma oferta verificada acima.")}</section>${renderProducerHub(filtered)}`;
 }
 
 function groupByProducer(items) {
@@ -346,9 +384,9 @@ function groupByProducer(items) {
   });
   return groups;
 }
-function renderProducerHub() {
-  if (!state.opportunities.length) return "";
-  const groups = groupByProducer(state.opportunities);
+function renderProducerHub(items = state.opportunities) {
+  if (!items.length) return "";
+  const groups = groupByProducer(items);
   const cards = Object.entries(groups).sort((a, b) => b[1].length - a[1].length).map(([producer, items]) => `
     <article class="card"><h3>${esc(producer)}</h3><p class="muted small">${items.length} produto(s) registrado(s) — só dados já cadastrados nesta KAREN.</p>
     ${items.map((item) => `<div class="kv"><span>${esc(item.name)}</span><b>${esc(item.market)} · ${money(item.price)} · ${esc(item.authorization)}</b></div>`).join("")}
@@ -358,7 +396,11 @@ function renderProducerHub() {
 
 function renderCampaigns() {
   const opportunityOptions = state.opportunities.map((item) => `<option value="${item.id}">${esc(item.name)}</option>`).join("");
-  const items = state.campaigns.map((item) => {
+  const filtered = state.campaigns.filter((item) => {
+    const opportunity = state.opportunities.find((entry) => entry.id === item.opportunityId);
+    return matchesFilterText([item.name, item.market, item.destination, opportunity?.name].join(" "), campaignFilter);
+  });
+  const items = filtered.map((item) => {
     const opportunity = state.opportunities.find((entry) => entry.id === item.opportunityId);
     return `<article class="card record">
       <div class="record-head"><div><h3>${esc(item.name)}</h3><p class="muted small">${esc(opportunity?.name || "Sem oportunidade vinculada")} · ${esc(item.market)}</p></div><span class="badge warn">PAUSADA</span></div>
@@ -388,9 +430,11 @@ function renderCampaigns() {
       <label>Descrições do anúncio<textarea name="descriptions" placeholder="Uma por linha, 2 a 4 descrições, até 90 caracteres."></textarea></label>
       <label>Textos adicionais<textarea name="ads" placeholder="Registre os textos para revisão."></textarea></label>
       <label>Observações<textarea name="notes"></textarea></label>
+      <p class="muted small">Teto de orçamento de teste: US$ ${testBudgetCap()}/dia (limite de segurança local — valores acima são bloqueados).</p>
       <button class="btn">Salvar como pausada</button>
     </form>
-    <div class="section-head"><h2>Campanhas preparadas</h2><span class="pill">${state.campaigns.length} pausadas</span></div>
+    <form id="campaignFilterForm" class="toolbar" style="margin-top:12px"><input name="q" type="search" placeholder="Buscar por nome, mercado, destino ou oportunidade" value="${esc(campaignFilter)}" aria-label="Buscar campanhas" style="flex:1;min-width:180px"><button class="btn secondary">Buscar</button>${campaignFilter ? `<button class="btn secondary" type="button" id="campaignFilterClear">Limpar</button>` : ""}</form>
+    <div class="section-head"><h2>Campanhas preparadas</h2><span class="pill">${filtered.length} de ${state.campaigns.length} pausadas</span></div>
     <section class="grid">${items || empty("Nenhuma campanha preparada", "Crie uma estrutura pausada para revisão.")}</section>`;
 }
 
@@ -596,15 +640,19 @@ function bindViewEvents() {
   }));
 
   document.getElementById("calculatorForm")?.addEventListener("submit",e=>{e.preventDefault();const d=formData(e.target);const commission=Number(d.commission),conv=Number(d.conversion)/100,margin=Number(d.margin)/100;const cpa=commission*(1-margin);const cpc=cpa*conv;const sales=Number(d.budget)&&commission?Number(d.budget)/commission:0;document.getElementById("calculatorResult").textContent=`CPA máximo: US$ ${cpa.toFixed(2)} · CPC máximo: US$ ${cpc.toFixed(2)} · Ponto de equilíbrio do teste: ${sales.toFixed(2)} vendas.`;});
-  document.getElementById("linkGuardForm")?.addEventListener("submit",async e=>{e.preventDefault();const url=formData(e.target).url;const out=document.getElementById("linkGuardResult");if(!url.startsWith("https://")){out.textContent="Alerta: URL sem HTTPS/SSL.";return;}out.textContent="Verificando...";try{const r=await fetch(`${state.settings.backendUrl}/api/link-guard`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});const d=await r.json().catch(()=>({}));if(!r.ok){out.textContent="Backend Link Guard indisponível.";return;}const chain=Array.isArray(d.chain)?d.chain:[];out.textContent=`Status ${d.status ?? "—"} · destino final ${d.finalUrl || url} · ${chain.length} etapa(s). ${d.warning || ""}`.trim();}catch{out.textContent="Não foi possível confirmar disponibilidade pelo backend.";}});
+  document.getElementById("linkGuardForm")?.addEventListener("submit",async e=>{e.preventDefault();const url=formData(e.target).url;const out=document.getElementById("linkGuardResult");if(!url.startsWith("https://")){out.textContent="Alerta: URL sem HTTPS/SSL.";return;}out.textContent="Verificando...";try{const r=await fetchWithTimeout(`${state.settings.backendUrl}/api/link-guard`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});const d=await r.json().catch(()=>({}));if(!r.ok){out.textContent="Backend Link Guard indisponível.";return;}const chain=Array.isArray(d.chain)?d.chain:[];out.textContent=`Status ${d.status ?? "—"} · destino final ${d.finalUrl || url} · ${chain.length} etapa(s). ${d.warning || ""}`.trim();}catch(error){out.textContent=fetchErrorMessage(error,"Não foi possível confirmar disponibilidade pelo backend.");}});
   const huntForm = document.getElementById("huntForm");
   huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
   const producerEventForm=document.getElementById("producerEventForm");
   producerEventForm?.addEventListener("submit",(event)=>{event.preventDefault();const record=formData(producerEventForm);if(state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record))){toast("Cadastro já existe; não foi duplicado.");return;}addRecord("producerEvents",record,"Produtor/evento salvo no Radar.");});
   const wordpressImportForm=document.getElementById("wordpressImportForm");
-  wordpressImportForm?.addEventListener("submit",async(event)=>{event.preventDefault();const base=formData(wordpressImportForm).wordpressUrl.trim().replace(/\/$/,"");const result=document.getElementById("wordpressResult");if(!/^https:\/\//.test(base)){result.textContent="Informe uma URL HTTPS válida do WordPress.";return;}state.settings.wordpressUrl=base;saveState();result.textContent="Consultando WordPress...";try{let imported=0,skipped=0,fetchFailed=0;for(const type of ["posts","pages"]){const response=await fetch(`${base}/wp-json/wp/v2/${type}?per_page=50&_fields=title,link,date,excerpt,content`);if(!response.ok){fetchFailed++;continue;}const items=await response.json();for(const item of items){const title=(item.title?.rendered||"").replace(/<[^>]+>/g,"").trim();const text=`${title} ${item.excerpt?.rendered||""} ${item.content?.rendered||""}`.replace(/<[^>]+>/g," ");if(/privacy|terms of service|contact us|política|cookies/i.test(title)||!/(workshop|webinar|masterclass|summit|congresso|lançamento|lancamento|evento)/i.test(text)){skipped++;continue;}const category=/webinar/i.test(text)?"Webinar":/masterclass/i.test(text)?"Masterclass":/workshop/i.test(text)?"Workshop":/summit|congresso/i.test(text)?"Summit/congresso online":/livro/i.test(text)?"Lançamento de livro":"Lançamento de produto digital";const affiliate=/afiliad|affiliate|comissão|commission/i.test(text);const record={producer:"",company:base,eventTitle:title,category,source:"WordPress",eventDate:"",publishedDate:item.date||"",officialUrl:item.link||"",registrationUrl:"",affiliateUrl:"",commission:"",classification:affiliate?"B":"C",affiliatePossibility:affiliate?"Não verificado":"Não verificado",approvalStatus:"Não solicitado",paidTrafficRules:"Não verificado",notes:"Importado do WordPress (fonte: WordPress). Data do evento não informada — a data guardada é a de publicação do post/página. Verificar produtor, data do evento, comissão, regras e aprovação na fonte oficial."};if(state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record))){skipped++;continue;}state.producerEvents.unshift({id:uid(),createdAt:new Date().toISOString(),...record});imported++;}}if(fetchFailed===2){result.textContent="Não consegui ler a API pública desse WordPress. Confira a URL e se /wp-json está acessível.";return;}logActivity(`WordPress importado para o Radar: ${imported} novos registros.`);saveState(`WordPress: ${imported} importados, ${skipped} ignorados/duplicados${fetchFailed ? `, ${fetchFailed} consulta(s) falhou(aram)` : ""}.`);render();}catch{result.textContent="Não consegui ler a API pública desse WordPress. Confira a URL e se /wp-json está acessível.";}});
+  wordpressImportForm?.addEventListener("submit",async(event)=>{event.preventDefault();const base=formData(wordpressImportForm).wordpressUrl.trim().replace(/\/$/,"");const result=document.getElementById("wordpressResult");if(!/^https:\/\//.test(base)){result.textContent="Informe uma URL HTTPS válida do WordPress.";return;}state.settings.wordpressUrl=base;saveState();result.textContent="Consultando WordPress...";try{let imported=0,skipped=0,fetchFailed=0;for(const type of ["posts","pages"]){const response=await fetchWithTimeout(`${base}/wp-json/wp/v2/${type}?per_page=50&_fields=title,link,date,excerpt,content`);if(!response.ok){fetchFailed++;continue;}const items=await response.json();for(const item of items){const title=(item.title?.rendered||"").replace(/<[^>]+>/g,"").trim();const text=`${title} ${item.excerpt?.rendered||""} ${item.content?.rendered||""}`.replace(/<[^>]+>/g," ");if(/privacy|terms of service|contact us|política|cookies/i.test(title)||!/(workshop|webinar|masterclass|summit|congresso|lançamento|lancamento|evento)/i.test(text)){skipped++;continue;}const category=/webinar/i.test(text)?"Webinar":/masterclass/i.test(text)?"Masterclass":/workshop/i.test(text)?"Workshop":/summit|congresso/i.test(text)?"Summit/congresso online":/livro/i.test(text)?"Lançamento de livro":"Lançamento de produto digital";const affiliate=/afiliad|affiliate|comissão|commission/i.test(text);const record={producer:"",company:base,eventTitle:title,category,source:"WordPress",eventDate:"",publishedDate:item.date||"",officialUrl:item.link||"",registrationUrl:"",affiliateUrl:"",commission:"",classification:affiliate?"B":"C",affiliatePossibility:affiliate?"Não verificado":"Não verificado",approvalStatus:"Não solicitado",paidTrafficRules:"Não verificado",notes:"Importado do WordPress (fonte: WordPress). Data do evento não informada — a data guardada é a de publicação do post/página. Verificar produtor, data do evento, comissão, regras e aprovação na fonte oficial."};if(state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record))){skipped++;continue;}state.producerEvents.unshift({id:uid(),createdAt:new Date().toISOString(),...record});imported++;}}if(fetchFailed===2){result.textContent="Não consegui ler a API pública desse WordPress. Confira a URL e se /wp-json está acessível.";return;}logActivity(`WordPress importado para o Radar: ${imported} novos registros.`);saveState(`WordPress: ${imported} importados, ${skipped} ignorados/duplicados${fetchFailed ? `, ${fetchFailed} consulta(s) falhou(aram)` : ""}.`);render();}catch(error){result.textContent=fetchErrorMessage(error,"Não consegui ler a API pública desse WordPress. Confira a URL e se /wp-json está acessível.");}});
   const producerEventFilter=document.getElementById("producerEventFilter");
   producerEventFilter?.addEventListener("submit",(event)=>{event.preventDefault();producerEventFilters=formData(producerEventFilter);render();});
+  document.getElementById("opportunityFilterForm")?.addEventListener("submit", (event) => { event.preventDefault(); opportunityFilter = formData(event.target).q || ""; render(); });
+  document.getElementById("opportunityFilterClear")?.addEventListener("click", () => { opportunityFilter = ""; render(); });
+  document.getElementById("campaignFilterForm")?.addEventListener("submit", (event) => { event.preventDefault(); campaignFilter = formData(event.target).q || ""; render(); });
+  document.getElementById("campaignFilterClear")?.addEventListener("click", () => { campaignFilter = ""; render(); });
   document.querySelectorAll("[data-convert-hunt]").forEach((button) => button.addEventListener("click", () => {
     const hunt = state.hunts.find((item) => item.id === button.dataset.convertHunt);
     if (!hunt) return;
@@ -632,6 +680,7 @@ function bindViewEvents() {
     const errors = [];
     const lines = (value) => String(value || "").split(/\n|,/).map((entry) => entry.trim()).filter(Boolean);
     if (!(Number(item.dailyBudget) > 0)) errors.push("orçamento precisa ser maior que zero");
+    if (Number(item.dailyBudget) > testBudgetCap()) errors.push(`orçamento de teste acima do teto de US$ ${testBudgetCap()}/dia`);
     if (!/^https:\/\//.test(item.destination || "")) errors.push("destino precisa ser uma URL HTTPS");
     if (!lines(item.keywords).length) errors.push("informe ao menos uma palavra-chave");
     const headlines = lines(item.headlines);
@@ -654,7 +703,7 @@ function bindViewEvents() {
     const lines = (value) => String(value || "").split(/\n|,/).map((entry) => entry.trim()).filter(Boolean);
     const payload = { name: item.name, dailyBudget: Number(item.dailyBudget), finalUrl: item.destination, keywords: lines(item.keywords), negativeKeywords: lines(item.negatives), headlines: lines(item.headlines), descriptions: lines(item.descriptions), humanApproved: true, confirmPaused: true };
     try {
-      const response = await fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": apiKey }, body: JSON.stringify(payload) });
+      const response = await fetchWithTimeout(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": apiKey }, body: JSON.stringify(payload) });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || `Backend respondeu ${response.status}`);
       logActivity(path.includes("create-paused") ? "Campanha enviada ao Google Ads como pausada." : "Campanha validada no backend; nada foi criado.");
@@ -670,7 +719,7 @@ function bindViewEvents() {
     if (item && confirm("Criar esta campanha no Google Ads somente como PAUSADA? Nenhum anúncio será ativado.")) campaignApi(item, "/api/google-ads/campaigns/create-paused");
   }));
   const campaignForm = document.getElementById("campaignForm");
-  campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("campaigns", { ...formData(campaignForm), status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
+  campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(campaignForm); if (Number(data.dailyBudget) > testBudgetCap()) { toast(`Orçamento acima do teto de teste (US$ ${testBudgetCap()}/dia). Ajuste antes de salvar.`); return; } addRecord("campaigns", { ...data, status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
   document.querySelectorAll("[data-toggle-approval]").forEach((button) => button.addEventListener("click", () => {
     const campaign = state.campaigns.find((item) => item.id === button.dataset.toggleApproval);
     if (!campaign) return;
@@ -706,12 +755,12 @@ function bindViewEvents() {
     if (!base) { result.textContent = "Salve primeiro a URL HTTPS da API em Relatórios."; return; }
     result.textContent = "Consultando status no backend…";
     try {
-      const response = await fetch(`${base}/api/google-ads/status`);
+      const response = await fetchWithTimeout(`${base}/api/google-ads/status`);
       const data = await response.json().catch(() => ({}));
       if (!response.ok) { result.textContent = `Backend respondeu com status ${response.status}. Google Ads continua não conectado.`; return; }
       result.textContent = data.configured ? "Google Ads configurado no backend." : `Google Ads não conectado. Faltando no backend: ${(data.missing || []).join(", ") || "verificação indisponível"}.`;
-    } catch {
-      result.textContent = "Não foi possível alcançar o backend. Google Ads continua não conectado.";
+    } catch (error) {
+      result.textContent = fetchErrorMessage(error, "Não foi possível alcançar o backend. Google Ads continua não conectado.");
     }
   });
 
@@ -823,10 +872,10 @@ function bindViewEvents() {
     if (!base) { result.textContent = "Salve primeiro a URL HTTPS da API."; return; }
     result.textContent = "Testando conexão…";
     try {
-      const response = await fetch(`${base}/health`, { method: "GET" });
+      const response = await fetchWithTimeout(`${base}/health`, { method: "GET" });
       result.textContent = response.ok ? "API respondeu ao teste /health." : `API respondeu com status ${response.status}.`;
-    } catch {
-      result.textContent = "Não foi possível alcançar a API. Verifique URL, HTTPS e CORS.";
+    } catch (error) {
+      result.textContent = fetchErrorMessage(error, "Não foi possível alcançar a API. Verifique URL, HTTPS e CORS.");
     }
   });
   const syncKeyValue = () => document.querySelector('#syncForm input[name="syncKey"]')?.value.trim() || "";
@@ -837,18 +886,18 @@ function bindViewEvents() {
     out.textContent = "Enviando para o banco centralizado...";
     try {
       const payload = { ...state, campaigns: state.campaigns.map((c) => ({ ...c, status: "PAUSADA" })) };
-      const r = await fetch(`${state.settings.backendUrl}/api/sync`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": key }, body: JSON.stringify(payload) });
+      const r = await fetchWithTimeout(`${state.settings.backendUrl}/api/sync`, { method: "POST", headers: { "Content-Type": "application/json", "X-Karen-Api-Key": key }, body: JSON.stringify(payload) });
       const d = await r.json().catch(() => ({}));
       out.textContent = r.ok ? "Registros enviados ao banco centralizado. Campanhas mantidas pausadas." : (d.error || `Falha na sincronização (status ${r.status}).`);
       if (r.ok) { logActivity("Sincronização enviada ao banco centralizado."); saveState(); }
-    } catch { out.textContent = "Não foi possível alcançar o backend de sincronização."; }
+    } catch (error) { out.textContent = fetchErrorMessage(error, "Não foi possível alcançar o backend de sincronização."); }
   });
   document.getElementById("syncDownloadButton")?.addEventListener("click", async () => {
     const out = syncOut(); const key = syncKeyValue();
     if (!key) { out.textContent = "Informe a chave de sincronização."; return; }
     out.textContent = "Baixando do banco centralizado...";
     try {
-      const r = await fetch(`${state.settings.backendUrl}/api/sync`, { headers: { "X-Karen-Api-Key": key } });
+      const r = await fetchWithTimeout(`${state.settings.backendUrl}/api/sync`, { headers: { "X-Karen-Api-Key": key } });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) { out.textContent = d.error || `Falha ao baixar (status ${r.status}).`; return; }
       const remote = d.data;
@@ -863,7 +912,7 @@ function bindViewEvents() {
       logActivity(`Sincronização baixada do banco centralizado: ${added} registros novos.`);
       saveState();
       out.textContent = `Sincronização concluída: ${added} registro(s) novo(s) incorporado(s), locais preservados, campanhas pausadas.`;
-    } catch { out.textContent = "Não foi possível alcançar o backend de sincronização."; }
+    } catch (error) { out.textContent = fetchErrorMessage(error, "Não foi possível alcançar o backend de sincronização."); }
   });
 }
 

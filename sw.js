@@ -1,4 +1,4 @@
-const CACHE = "karen-ads-mobile-v17-auditoria";
+const CACHE = "karen-ads-mobile-v18-finalizacao";
 const ASSETS = ["./", "./index.html", "./styles.css", "./app.js", "./manifest.webmanifest", "./icons/karen.svg", "./icons/icon-192.png", "./icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
