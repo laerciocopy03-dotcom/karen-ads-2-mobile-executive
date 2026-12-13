@@ -8,6 +8,8 @@ const emptyState = () => ({
   campaigns: [],
   presells: [],
   hunts: [],
+  hunterSearches: [],
+  hunterResults: [],
   producerEvents: [],
   flookTasks: [],
   flookInbox: [],
@@ -15,7 +17,7 @@ const emptyState = () => ({
   settings: { backendUrl: "https://karen-google-ads-api.laerciocopy03.workers.dev", wordpressUrl: "https://featuredproducts2.com", testBudgetCapUsd: 10 }
 });
 
-const COLLECTIONS = ["opportunities", "campaigns", "presells", "hunts", "producerEvents", "flookTasks", "flookInbox", "activity"];
+const COLLECTIONS = ["opportunities", "campaigns", "presells", "hunts", "hunterSearches", "hunterResults", "producerEvents", "flookTasks", "flookInbox", "activity"];
 // Valida o estado carregado: coleções precisam ser arrays; se corrompido,
 // volta ao padrão vazio em vez de quebrar a tela. Campanhas sempre PAUSADA.
 function normalizeState(parsed) {
@@ -149,6 +151,394 @@ function classification(score, authorization) {
   return "DESCARTADA";
 }
 
+// ---------- Gerador completo de campanhas (rascunho) ----------
+// Funções puras: não tocam DOM nem salvam nada (exceto testBudgetCap,
+// que lê o teto configurado em state). Podem ser testadas em Node com
+// stubs de DOM — são funções globais neste arquivo.
+// Regras de segurança (nunca inventar dados):
+// - preço/comissão ausentes → "Não confirmado"; comissão por venda null.
+// - sem autorização escrita → rascunho BLOQUEADO PARA ENVIO, mas gerável
+//   localmente para revisão.
+// - textos nunca prometem renda/emprego/clientes nem usam superlativos
+//   não comprovados; termos bloqueados são filtrados e listados abaixo.
+// - destino só HTTPS; orçamento acima do teto é barrado antes de salvar.
+// - campanhas geradas entram sempre PAUSADA, humanApproved:false, Search
+//   only, Display e parceiros de pesquisa desligados.
+const BLOCKED_TERMS = [
+  // Português — promessas proibidas
+  "garantido", "garantia de renda", "ganhe $", "ganhe dinheiro", "dinheiro garantido",
+  "renda garantida", "trabalho garantido", "emprego garantido", "clientes garantidos",
+  "fique rico", "enriqueça", "milagre", "100% garantido", "sem risco", "lucro garantido",
+  "renda fácil", "dinheiro fácil", "ganhe renda", "salário garantido", "ganhos garantidos",
+  "resultados garantidos", "sucesso garantido",
+  // Inglês — promessas proibidas
+  "guaranteed", "guaranteed income", "make money fast", "get rich", "rich quick",
+  "guaranteed job", "guaranteed work", "guaranteed clients", "miracle",
+  "earn $", "make $", "guaranteed profit", "risk-free profit", "easy money",
+  "passive income guaranteed", "no risk", "100% profit", "guaranteed results",
+  "guaranteed success", "earn money fast"
+];
+function containsBlockedTerm(text) {
+  const hay = String(text || "").toLowerCase();
+  return BLOCKED_TERMS.filter((term) => hay.includes(term.toLowerCase()));
+}
+function shortProductName(name, maxLen = 22) {
+  const clean = String(name || "").trim().replace(/\s+/g, " ");
+  if (!clean) return "";
+  if (clean.length <= maxLen) return clean;
+  const words = clean.split(" ");
+  let out = "";
+  for (const word of words) {
+    const next = out ? `${out} ${word}` : word;
+    if (next.length > maxLen) break;
+    out = next;
+  }
+  return out || clean.slice(0, maxLen);
+}
+function fitToLength(text, maxLen) {
+  const clean = String(text || "").trim().replace(/\s+/g, " ");
+  if (clean.length <= maxLen) return clean;
+  const cut = clean.slice(0, maxLen);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace > 10 ? cut.slice(0, lastSpace) : cut).trim();
+}
+function campaignLanguage(opportunity) {
+  const market = String(opportunity?.market || "");
+  return ["Estados Unidos", "Reino Unido", "Canadá", "Austrália"].includes(market) ? "en" : "pt";
+}
+// Ângulo/dor em português não entra em anúncio em inglês (e vice-versa não
+// é detectável com segurança — em PT o texto entra como cadastrado).
+function textMatchesCampaignLanguage(text, lang) {
+  if (lang !== "en") return true;
+  return !/[à-úÀ-Ú]/.test(String(text || "")) && !/\b(para|com|em|por|que|seu|sua|seus|suas|não|mais|muito|como|quando|onde|sem|sobre|entre|pela|pelo|pelas|pelos|das|dos|nas|nos|aos|uma|uns|umas|ser|são|ter|está|estão)\b/i.test(String(text || ""));
+}
+const HEADLINE_TEMPLATES = {
+  en: [
+    (n) => `${n} — Official Site`,
+    (n) => `Buy ${n} Online`,
+    (n) => `${n} — Learn More`,
+    (n) => `See How ${n} Works`,
+    (n) => `Discover ${n} Today`,
+    (n) => `Get Started With ${n}`,
+    (n) => `Try ${n} Now`,
+    (n, a) => (a ? `${n} For ${a}` : null),
+    (n) => `How ${n} Can Help`,
+    (n) => `Explore ${n} Now`,
+    (n) => `${n} — Official Page`,
+    (n) => `Learn About ${n}`,
+    (n) => `${n} — Get Details`,
+    (n) => `Start With ${n} Today`,
+    (n) => `${n} — See Details`
+  ],
+  pt: [
+    (n) => `${n} — Site Oficial`,
+    (n) => `Comprar ${n} Online`,
+    (n) => `${n} — Saiba Mais`,
+    (n) => `Veja Como ${n} Funciona`,
+    (n) => `Conheça ${n} Hoje`,
+    (n) => `Comece Com ${n}`,
+    (n) => `Teste ${n} Agora`,
+    (n, a) => (a ? `${n} Para ${a}` : null),
+    (n) => `Como ${n} Pode Ajudar`,
+    (n) => `Explore ${n} Agora`,
+    (n) => `${n} — Página Oficial`,
+    (n) => `Saiba Mais Sobre ${n}`,
+    (n) => `${n} — Veja Detalhes`,
+    (n) => `Comece Hoje Com ${n}`,
+    (n) => `${n} — Detalhes`
+  ]
+};
+const HEADLINE_FALLBACKS = {
+  en: ["Learn More Today", "See Details Here", "Find Out More", "Get The Details", "Visit The Official Page"],
+  pt: ["Saiba Mais Hoje", "Veja Os Detalhes", "Descubra Mais", "Confira Os Detalhes", "Visite A Página Oficial"]
+};
+function generateDescriptions(opportunity, lang, name) {
+  const price = hasEvidenceNumber(opportunity.price) ? money(opportunity.price) : null;
+  const templates = lang === "en" ? [
+    `Discover ${name} — see how it works. Official page, full details.`,
+    price ? `${name} from ${price}. Learn what it offers and how to start.` : `Learn what ${name} offers and how to get started today.`,
+    `${name} — official page. Check the details before you decide.`,
+    `See how ${name} works. Visit the official site to learn more.`
+  ] : [
+    `Conheça ${name} — veja como funciona. Página oficial, detalhes.`,
+    price ? `${name} a partir de ${price}. Veja o que oferece e como começar.` : `Saiba o que ${name} oferece e como começar hoje.`,
+    `${name} — página oficial. Confira os detalhes antes de decidir.`,
+    `Veja como ${name} funciona. Visite o site oficial e saiba mais.`
+  ];
+  const out = [];
+  for (const template of templates) {
+    const text = fitToLength(template, 90);
+    if (!text || containsBlockedTerm(text).length) continue;
+    if (!out.includes(text)) out.push(text);
+  }
+  const fallbacks = lang === "en"
+    ? ["Learn more on the official page. Details, pricing and how it works.", "Visit the official page to see the details and get started."]
+    : ["Saiba mais na página oficial. Detalhes, preço e como funciona.", "Visite a página oficial para ver os detalhes e começar."];
+  let i = 0;
+  while (out.length < 4 && i < fallbacks.length) { const t = fitToLength(fallbacks[i++], 90); if (t && !out.includes(t)) out.push(t); }
+  return out.slice(0, 4);
+}
+function generateAdCopy(opportunity) {
+  const lang = campaignLanguage(opportunity);
+  const fullName = String(opportunity.name || "").trim();
+  const audience = shortProductName(opportunity.audience, 14);
+  const candidates = [];
+  const push = (text) => {
+    if (!text) return;
+    const fitted = String(text).trim().replace(/\s+/g, " ");
+    if (!fitted || fitted.length > 30) return;
+    if (containsBlockedTerm(fitted).length) return;
+    if (!candidates.includes(fitted)) candidates.push(fitted);
+  };
+  // Tenta o nome completo e versões cada vez mais curtas, para o título
+  // caber inteiro em 30 caracteres sem cortar palavra no meio.
+  const build = (make) => {
+    for (const len of [25, 22, 18, 14, 10]) {
+      const n = shortProductName(fullName, len);
+      if (!n) continue;
+      const text = make(n, audience);
+      if (text && text.length <= 30 && !containsBlockedTerm(text).length) return text;
+    }
+    return null;
+  };
+  // Ângulo registrado na oportunidade: tem prioridade (só entra inteiro,
+  // ≤30 caracteres; nada de corte no meio da frase) e só no idioma da
+  // campanha — ângulo em PT não entra em anúncio em EN.
+  if (opportunity.angle && textMatchesCampaignLanguage(opportunity.angle, lang)) {
+    push(opportunity.angle);
+    push(build((n) => `${n} — ${shortProductName(opportunity.angle, 12)}`));
+  }
+  HEADLINE_TEMPLATES[lang].forEach((fn) => push(build(fn)));
+  let i = 0;
+  while (candidates.length < 15 && i < HEADLINE_FALLBACKS[lang].length) push(HEADLINE_FALLBACKS[lang][i++]);
+  return {
+    headlines: candidates.slice(0, 15),
+    descriptions: generateDescriptions(opportunity, lang, shortProductName(fullName, 25))
+  };
+}
+const KEYWORD_STOPWORDS = new Set([
+  "a", "an", "the", "and", "or", "for", "to", "of", "in", "on", "with", "how", "what", "is", "are", "you", "your", "that", "this", "from", "como", "para", "com", "que", "se", "um", "uma", "uns", "umas", "por", "ao", "aos", "da", "do", "das", "dos", "em", "na", "no", "nas", "nos", "seu", "sua", "mais", "muito", "sem", "sobre", "entre", "quando", "onde", "pela", "pelo", "pelas", "pelos", "ser", "são", "ter", "não", "sim"
+]);
+function extractTopicWords(text, max = 3) {
+  return String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter((w) => w.length >= 3 && !KEYWORD_STOPWORDS.has(w)).filter((w, i, arr) => arr.indexOf(w) === i).slice(0, max);
+}
+// Brand bidding: SÓ com opt-in explícito na oportunidade
+// (brandBiddingAllowed === true, a ser marcado somente com autorização
+// escrita do produtor). Por padrão a marca NÃO entra nas keywords: vários
+// produtores (ex: Job Hunter) proíbem bidding na marca e em cupons. O nome
+// do produto pode aparecer no texto do anúncio (afiliado promovendo a
+// própria oferta), mas nunca como palavra-chave sem essa autorização.
+function brandBiddingAllowed(opportunity) {
+  return opportunity && opportunity.brandBiddingAllowed === true;
+}
+function generateKeywordGroups(opportunity) {
+  const lang = campaignLanguage(opportunity);
+  const short = shortProductName(opportunity.name, 25);
+  const brandAllowed = brandBiddingAllowed(opportunity);
+  const topicWords = extractTopicWords(`${opportunity.pain || ""} ${opportunity.angle || ""}`, 2);
+  const topic = topicWords.join(" ");
+  const buy = brandAllowed ? (lang === "en" ? [
+    { match: "EXATA", text: `[buy ${short}]` },
+    { match: "EXATA", text: `[${short} price]` },
+    { match: "FRASE", text: `"buy ${short} online"` },
+    { match: "FRASE", text: `"${short} official"` }
+  ] : [
+    { match: "EXATA", text: `[comprar ${short}]` },
+    { match: "EXATA", text: `[${short} preço]` },
+    { match: "FRASE", text: `"comprar ${short} online"` },
+    { match: "FRASE", text: `"${short} oficial"` }
+  ]) : (topic ? (lang === "en" ? [
+    { match: "EXATA", text: `[buy ${topic}]` },
+    { match: "FRASE", text: `"${topic} online"` }
+  ] : [
+    { match: "EXATA", text: `[comprar ${topic}]` },
+    { match: "FRASE", text: `"${topic} online"` }
+  ]) : []);
+  const painText = String(opportunity.pain || "");
+  // Dor em outro idioma que o da campanha: não misturar idiomas nas
+  // palavras-chave — o grupo fica vazio com a orientação de traduzir.
+  const painMismatch = lang === "en" && !textMatchesCampaignLanguage(painText, lang);
+  const painWords = painMismatch ? [] : extractTopicWords(painText, 3);
+  const problem = painWords.map((w) => lang === "en"
+    ? { match: "FRASE", text: `"how to ${w}"` }
+    : { match: "FRASE", text: `"como ${w}"` });
+  const solution = brandAllowed ? (lang === "en" ? [
+    { match: "EXATA", text: `[${short}]` },
+    { match: "EXATA", text: `[${short} official]` },
+    { match: "FRASE", text: `"${short} official site"` },
+    { match: "FRASE", text: `"what is ${short}"` }
+  ] : [
+    { match: "EXATA", text: `[${short}]` },
+    { match: "EXATA", text: `[${short} oficial]` },
+    { match: "FRASE", text: `"${short} site oficial"` },
+    { match: "FRASE", text: `"o que é ${short}"` }
+  ]) : [];
+  return [
+    { id: "compra", name: "Intenção de compra", rationale: brandAllowed ? "Quem busca comprar ou saber o preço já está perto da decisão — maior intenção, menor volume." : (topic ? `Sem marca nas keywords (brand bidding não autorizado) — intenção de compra genérica sobre o tema: ${topic}.` : "Sem marca nas keywords (brand bidding não autorizado) e sem tema registrado — cadastre a dor/ângulo para gerar este grupo."), keywords: buy },
+    { id: "problema", name: "Problema", rationale: painMismatch ? "Dor registrada em português e a campanha é em inglês — traduza a dor na oportunidade para gerar este grupo." : painWords.length ? `Palavras extraídas da dor registrada na oportunidade: ${painWords.join(", ")}. Sem dor registrada, o grupo fica vazio.` : "Dor não registrada na oportunidade — grupo vazio. Cadastre a dor para gerar este grupo.", keywords: problem },
+    { id: "solucao", name: "Solução / nome do produto", rationale: brandAllowed ? "Busca direta pelo nome da própria oferta — brand bidding autorizado por escrito nesta oportunidade." : "Marca NÃO incluída nas keywords — brand bidding não autorizado nesta oportunidade. Ative brandBiddingAllowed somente com autorização escrita do produtor.", keywords: solution }
+  ];
+}
+// Negativas: adaptadas ao produto por palavras da ficha, sem inventar.
+// Base bilíngue cobre grátis/pirata, login/suporte, reembolso e emprego/vaga.
+const NEGATIVE_KEYWORDS_BASE = [
+  "free", "grátis", "gratuito", "gratis", "torrent", "crack", "pirata", "pirated",
+  "download pirata", "download free", "login", "sign in", "entrar", "suporte", "support",
+  "atendimento", "customer service", "reembolso", "refund", "emprego", "vaga", "vagas",
+  "trabalho", "job", "jobs", "employment", "vacancy", "hiring", "salário", "salary", "contratação"
+];
+function generateNegativeKeywords(opportunity) {
+  const list = [...NEGATIVE_KEYWORDS_BASE];
+  // Sem autorização de brand bidding, a própria marca vira negativa —
+  // bloqueia qualquer lance acidental na marca ou em cupons do produto.
+  if (!brandBiddingAllowed(opportunity) && opportunity.name) {
+    list.push(String(opportunity.name).toLowerCase(), shortProductName(opportunity.name, 25).toLowerCase());
+  }
+  const text = `${opportunity.name || ""} ${opportunity.angle || ""} ${opportunity.audience || ""}`.toLowerCase();
+  if (/software|app|curso|tool|kit|system|sistema|programa/.test(text)) list.push("crack download", "serial", "keygen");
+  if (/curso|training|treinamento|aula/.test(text)) list.push("curso grátis", "free course");
+  return [...new Set(list)];
+}
+function resolveFinalUrl(opportunity) {
+  const candidates = [
+    { url: opportunity.affiliateUrl, source: "link de afiliado cadastrado" },
+    { url: opportunity.evidenceUrl, source: "URL da evidência" }
+  ];
+  for (const candidate of candidates) {
+    const url = String(candidate.url || "").trim();
+    if (/^https:\/\//i.test(url)) return { url, source: candidate.source, warning: "" };
+  }
+  return { url: "", source: "", warning: "Sem URL HTTPS oficial confirmada — destino vazio. Informe a página oficial ou a presell antes de enviar." };
+}
+function commissionPerSale(price, commissionPct) {
+  if (!hasEvidenceNumber(price) || !hasEvidenceNumber(commissionPct)) return null;
+  return Number(price) * Number(commissionPct) / 100;
+}
+// Calculadora: comissão real por venda, CPA máximo = 70% da comissão,
+// CPC máximo por cenário de conversão DECLARADO (1%, 2%, 5%) — sempre
+// rotulado ESTIMATIVA, nunca dado real, porque a conversão não é conhecida.
+// Ponto de equilíbrio: vendas para cobrir o preço (preço/comissão) e
+// vendas para cobrir um dia de teste (orçamento/comissão).
+function campaignCalculator(opportunity, dailyBudget) {
+  const cap = testBudgetCap();
+  const price = hasEvidenceNumber(opportunity.price) ? Number(opportunity.price) : null;
+  const commissionPct = hasEvidenceNumber(opportunity.commission) ? Number(opportunity.commission) : null;
+  const commission = commissionPerSale(opportunity.price, opportunity.commission);
+  const requested = Number(dailyBudget);
+  const budgetBlocked = Number.isFinite(requested) && requested > cap;
+  const budget = Number.isFinite(requested) && requested > 0 ? Math.min(requested, cap) : cap;
+  const maxCpa = commission != null ? commission * 0.7 : null;
+  const scenarios = [1, 2, 5].map((ratePct) => ({
+    conversionRatePct: ratePct,
+    maxCpc: maxCpa != null ? maxCpa * ratePct / 100 : null,
+    label: "ESTIMATIVA — sem dados reais de CPC/conversão"
+  }));
+  return {
+    price, commissionPct,
+    commissionPerSale: commission,
+    commissionPerSaleLabel: commission != null ? money(commission) : "Não confirmado",
+    maxCpa,
+    maxCpaLabel: maxCpa != null ? money(maxCpa) : "Não confirmado",
+    cpcScenarios: scenarios,
+    breakEvenSalesPerPrice: commission != null && price != null ? price / commission : null,
+    salesToCoverTestDay: commission != null ? budget / commission : null,
+    dailyBudget: budget,
+    budgetCap: cap,
+    budgetBlocked,
+    projectionLabel: "ESTIMATIVA — sem dados reais de CPC/conversão"
+  };
+}
+function generateCampaignDraft(opportunity, options = {}) {
+  const authorized = opportunity.authorization === "Autorização escrita confirmada";
+  const ad = generateAdCopy(opportunity);
+  const keywordGroups = generateKeywordGroups(opportunity);
+  const negatives = generateNegativeKeywords(opportunity);
+  const finalUrl = resolveFinalUrl(opportunity);
+  const calculator = campaignCalculator(opportunity, options.dailyBudget);
+  const allKeywords = keywordGroups.flatMap((g) => g.keywords);
+  return {
+    name: `${opportunity.name} — Search Paused`,
+    opportunityId: opportunity.id,
+    market: opportunity.market || "Estados Unidos",
+    language: campaignLanguage(opportunity),
+    status: "PAUSADA",
+    humanApproved: false,
+    generatedBy: "campaign-generator",
+    generatedAt: new Date().toISOString(),
+    blockedForSending: !authorized,
+    blockReason: authorized ? "" : "BLOQUEADO PARA ENVIO — AGUARDAR AUTORIZAÇÃO",
+    authorization: opportunity.authorization || "Não verificado",
+    dailyBudget: calculator.dailyBudget,
+    budgetCap: calculator.budgetCap,
+    budgetBlocked: calculator.budgetBlocked,
+    destination: finalUrl.url,
+    destinationSource: finalUrl.source,
+    destinationWarning: finalUrl.warning,
+    keywords: allKeywords,
+    keywordGroups,
+    negatives,
+    headlines: ad.headlines,
+    descriptions: ad.descriptions,
+    calculator,
+    presellSuggestion: buildPresellDraft(opportunity),
+    notes: [
+      "Rascunho gerado localmente pelo gerador de campanhas — nada enviado, nada ativado.",
+      authorized ? "Autorização escrita confirmada na oportunidade." : "Sem autorização escrita confirmada — rascunho BLOQUEADO PARA ENVIO até autorização escrita.",
+      brandBiddingAllowed(opportunity) ? "Brand bidding autorizado por escrito nesta oportunidade (keywords com a marca)." : "Keywords SEM a marca — brand bidding não autorizado; a marca entrou como negativa.",
+      finalUrl.warning || `Destino: ${finalUrl.url} (${finalUrl.source}).`,
+      `Rede: somente Search. Display e parceiros de pesquisa desligados.`,
+      `Orçamento de teste: US$ ${calculator.dailyBudget}/dia (teto US$ ${calculator.budgetCap}/dia).`
+    ].join("\n")
+  };
+}
+function campaignDraftToRecord(draft) {
+  const keywordLines = draft.keywords.map((k) => k.text).join("\n");
+  return {
+    name: draft.name,
+    opportunityId: draft.opportunityId,
+    market: draft.market,
+    dailyBudget: draft.dailyBudget,
+    destination: draft.destination,
+    keywords: keywordLines,
+    negatives: draft.negatives.join("\n"),
+    headlines: draft.headlines.join("\n"),
+    descriptions: draft.descriptions.join("\n"),
+    ads: `Anúncio responsivo gerado (${draft.headlines.length} títulos, ${draft.descriptions.length} descrições). Idioma: ${draft.language === "en" ? "inglês" : "português"}.`,
+    notes: draft.notes,
+    status: "PAUSADA",
+    humanApproved: false,
+    generatedBy: "campaign-generator",
+    generatedAt: draft.generatedAt,
+    blockedForSending: draft.blockedForSending,
+    blockReason: draft.blockReason,
+    keywordGroups: draft.keywordGroups,
+    calculator: draft.calculator
+  };
+}
+// Validação no cliente ANTES de pedir a chave da API: orçamento>0, dentro
+// do teto, URL HTTPS, keywords, 3–15 títulos (≤30 caracteres), 2–4
+// descrições (≤90 caracteres) e nenhum termo bloqueado nos textos.
+function validateCampaignLocal(item) {
+  const errors = [];
+  // Palavras-chave: vírgula ou quebra de linha. Títulos/descrições: só
+  // quebra de linha — vírgula faz parte do texto do anúncio.
+  const lines = (value) => String(value || "").split(/\n|,/).map((entry) => entry.trim()).filter(Boolean);
+  const textLines = (value) => String(value || "").split(/\n/).map((entry) => entry.trim()).filter(Boolean);
+  if (!(Number(item.dailyBudget) > 0)) errors.push("orçamento precisa ser maior que zero");
+  if (Number(item.dailyBudget) > testBudgetCap()) errors.push(`orçamento de teste acima do teto de US$ ${testBudgetCap()}/dia`);
+  if (!/^https:\/\//.test(item.destination || "")) errors.push("destino precisa ser uma URL HTTPS");
+  if (!lines(item.keywords).length) errors.push("informe ao menos uma palavra-chave");
+  const headlines = textLines(item.headlines);
+  if (headlines.length < 3 || headlines.length > 15) errors.push("títulos: de 3 a 15");
+  if (headlines.some((h) => h.length > 30)) errors.push("título acima de 30 caracteres");
+  const descriptions = textLines(item.descriptions);
+  if (descriptions.length < 2 || descriptions.length > 4) errors.push("descrições: de 2 a 4");
+  if (descriptions.some((d) => d.length > 90)) errors.push("descrição acima de 90 caracteres");
+  const blocked = containsBlockedTerm([item.headlines, item.descriptions, item.ads, item.notes].filter(Boolean).join("\n"));
+  if (blocked.length) errors.push(`termo bloqueado nos textos: ${[...new Set(blocked)].join(", ")}`);
+  return errors;
+}
+
 function renderExecutive() {
   const authorized = state.opportunities.filter((item) => item.authorization === "Autorização escrita confirmada").length;
   const pending = state.opportunities.length - authorized;
@@ -222,6 +612,70 @@ function renderIntelligence(){
  <h3>Executive Reports</h3><div class="kv"><span>Investimento registrado — Local (manual)</span><b>${money(totals.invested, "BRL")}</b></div><div class="kv"><span>Receita/lucro — Local (manual)</span><b>${money(totals.revenue, "BRL")}</b></div><div class="kv"><span>Google Ads (tempo real)</span><b>Não conectado</b></div><div class="kv"><span>Auditoria</span><b>${state.activity.length} registros locais</b></div></section>`;
 }
 
+function renderHunterAutoSearch() {
+  const results = state.hunterResults || [];
+  const filtered = hunterFilteredResults();
+  const now = Date.now();
+  const upcoming = results.filter((r) => r.launchDate && new Date(r.launchDate).getTime() >= now && new Date(r.launchDate).getTime() - now <= 7 * 864e5).sort((a, b) => new Date(a.launchDate) - new Date(b.launchDate));
+  const best = results.filter((r) => r.classification === "B");
+  const lastSearch = (state.hunterSearches || [])[0];
+  const countries = [...new Set(results.map((r) => r.country).filter(Boolean))];
+  const languages = [...new Set(results.map((r) => r.language).filter(Boolean))];
+  const categories = [...new Set(results.map((r) => r.category).filter(Boolean))];
+  const cards = filtered.map((r) => {
+    const key = r.id || hunterResultKey(r);
+    const saved = hunterAlreadySaved(r);
+    const sale = (r.price != null && r.commissionPct != null) ? (r.price * r.commissionPct / 100) : null;
+    return `<article class="card record">
+      <div class="record-head"><div><h3>${esc(r.name)}</h3><p class="muted small">${esc(r.producer || "Produtor não informado")} · ${esc(r.network || "Rede não informada")} · ${esc((r.sources || [r.source]).filter(Boolean).join(", "))}</p></div><span class="badge ${r.classification === "DESCARTADO" ? "danger" : r.classification === "C" ? "warn" : ""}">${esc(r.classification)}</span></div>
+      <div class="kv"><span>Lançamento</span><b>${r.launchDate ? new Date(r.launchDate).toLocaleString("pt-BR") : "Data não confirmada"}</b></div>
+      <div class="kv"><span>Preço</span><b>${r.price != null ? money(r.price) : "Não confirmado"}</b></div>
+      <div class="kv"><span>Comissão</span><b>${r.commissionPct != null ? `${esc(r.commissionPct)}%${sale != null ? ` (${money(sale)}/venda)` : ""}` : "Não confirmada"}</b></div>
+      ${r.epc != null ? `<div class="kv"><span>EPC líquido</span><b>${money(r.epc)}</b></div>` : ""}
+      ${r.gravity != null ? `<div class="kv"><span>Gravidade (ClickBank)</span><b>${esc(r.gravity)}</b></div>` : ""}
+      ${r.avgSale != null ? `<div class="kv"><span>Valor médio por venda</span><b>${money(r.avgSale)}</b></div>` : ""}
+      <div class="kv"><span>Categoria</span><b>${esc(r.category || "—")}</b></div>
+      <div class="kv"><span>País / idioma</span><b>${esc(r.country || "Não confirmado")} · ${esc(r.language || "Não confirmado")}</b></div>
+      <p class="muted small">Autorização de tráfego pago: <b>Não verificado</b> — aguardar autorização escrita. ${r.launchDateRaw ? `Fonte informa: ${esc(r.launchDateRaw)}.` : ""}</p>
+      ${r.sourceUrl ? `<p class="small">Fonte: <a href="${esc(r.sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.sourceUrl)}</a></p>` : ""}
+      ${r.affiliateUrl ? `<p class="small">Página de afiliados: <a href="${esc(r.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.affiliateUrl)}</a></p>` : ""}
+      ${r.productUrl && r.productUrl !== r.sourceUrl ? `<p class="small">Página do produto: <a href="${esc(r.productUrl)}" target="_blank" rel="noopener noreferrer">${esc(r.productUrl)}</a></p>` : ""}
+      <div class="actions">${saved ? `<span class="badge">Já salva em Oportunidades</span><button class="btn secondary" data-generate-campaign-hunter="${esc(key)}">Gerar campanha completa (rascunho)</button>` : `<button class="btn secondary" data-save-hunter-result="${esc(key)}">Salvar como oportunidade</button><button class="btn secondary" data-generate-campaign-hunter="${esc(key)}">Salvar e gerar campanha (rascunho)</button>`}</div>
+    </article>`;
+  }).join("");
+  const history = (state.hunterSearches || []).map((s) => `
+    <article class="card record">
+      <div class="record-head"><div><h3>Pesquisa de ${new Date(s.searchedAt).toLocaleString("pt-BR")}</h3><p class="muted small">${s.total} encontrada(s) · ${s.newCount} nova(s)</p></div></div>
+      ${(s.sources || []).map((src) => `<div class="kv"><span>${esc(src.name)}</span><b>${src.status === "ok" ? `${src.count} resultado(s)` : src.status === "failed" ? `Falhou — ${esc(src.reason || "erro")}` : `Não consultada — ${esc(src.reason || "")}`}</b></div>`).join("")}
+    </article>`).join("");
+  return `<section class="panel" style="margin-top:18px">
+    <p class="eyebrow">PESQUISA AUTOMÁTICA</p>
+    <h2>Pesquisar lançamentos agora</h2>
+    <p class="muted small">Busca nas fontes públicas — Muncheye, SureFire Launch, CBSnooper (ClickBank) e Affiliate.wiki — sem login e sem burlar nada. WarriorPlus, ClickBank e Digistore24 exigem conta e <b>não são consultados</b>; JVZoo e OfferVault não têm lista pública. Comissão e autorização de PPC só entram quando comprovadas na fonte; o resto fica como <b>NÃO CONFIRMADO</b>. Nenhuma campanha é criada.</p>
+    <div class="toolbar">
+      <button class="btn" id="hunterSearchButton" style="flex:1;min-width:220px;padding:14px" ${hunterSearching ? "disabled" : ""}>${hunterSearching ? "PESQUISANDO…" : "PESQUISAR LANÇAMENTOS AGORA"}</button>
+      <button class="btn secondary" id="hunterRefreshButton" ${hunterSearching ? "disabled" : ""}>Atualizar pesquisa</button>
+    </div>
+    <p id="hunterSearchStatus" class="muted small">${hunterSearching ? "Pesquisando… consultando Muncheye, SureFire Launch, CBSnooper e Affiliate.wiki. Pode levar até 1 minuto." : esc(hunterSearchMessage || (lastSearch ? `Última pesquisa: ${new Date(lastSearch.searchedAt).toLocaleString("pt-BR")} — ${lastSearch.total} resultado(s).` : "Nenhuma pesquisa automática feita ainda neste aparelho."))}</p>
+    ${results.length ? `
+    <div class="metrics">
+      <article class="metric"><span>Oportunidades encontradas</span><strong>${results.length}</strong><small>${lastSearch ? `${lastSearch.newCount} nova(s) na última pesquisa` : ""}</small></article>
+      <article class="metric"><span>Próximos eventos (7 dias)</span><strong>${upcoming.length}</strong><small>${upcoming.slice(0, 2).map((r) => esc(r.name)).join(" · ") || "Nenhum nos próximos 7 dias"}</small></article>
+      <article class="metric"><span>Melhores (classe B)</span><strong>${best.length}</strong><small>Preço e comissão confirmados</small></article>
+    </div>
+    <form id="hunterFilterForm" class="grid" style="margin-top:14px"><h3>Filtros</h3><div class="form-grid">
+      <label>País<select name="country"><option value="">Todos</option>${optionList(countries, hunterFilters.country)}</select></label>
+      <label>Idioma<select name="language"><option value="">Todos</option>${optionList(languages, hunterFilters.language)}</select></label>
+      <label>Categoria<select name="category"><option value="">Todas</option>${optionList(categories, hunterFilters.category)}</select></label>
+      <label>Data<input name="date" type="date" value="${esc(hunterFilters.date)}"></label>
+    </div><div class="toolbar"><button class="btn secondary">Filtrar resultados</button>${(hunterFilters.country || hunterFilters.language || hunterFilters.category || hunterFilters.date) ? `<button class="btn secondary" type="button" id="hunterFilterClear">Limpar filtros</button>` : ""}</div></form>
+    <div class="section-head"><h3>Resultados da pesquisa</h3><span class="pill">${filtered.length} de ${results.length} registros</span></div>
+    <div class="toolbar"><button class="btn" id="hunterSaveAllButton">Salvar todas as válidas em Oportunidades</button></div>
+    <section class="grid">${cards || empty("Nenhum resultado com estes filtros", "Limpe os filtros para ver todos os resultados da pesquisa.")}</section>` : ""}
+    ${history ? `<div class="section-head"><h3>Histórico de pesquisas</h3><span class="pill">${state.hunterSearches.length} pesquisa(s)</span></div><section class="grid">${history}</section>` : ""}
+  </section>`;
+}
+
 function renderHunter() {
   const items = state.hunts.map((item) => `
     <article class="card record">
@@ -232,7 +686,8 @@ function renderHunter() {
     </article>`).join("");
   return `
     <p class="eyebrow">GLOBAL HUNTER</p><h1>Pesquisa internacional</h1>
-    <p class="muted">Organize alvos de pesquisa por mercado prioritário. Este módulo registra sua investigação; ele ainda não busca dados externos automaticamente.</p>
+    <p class="muted">Use a pesquisa automática abaixo para buscar lançamentos nas fontes públicas, ou organize alvos manualmente por mercado prioritário.</p>
+    ${renderHunterAutoSearch()}
     <form class="panel" id="huntForm" style="margin-top:18px">
       <h2>Nova investigação</h2>
       <label>Título ou nicho<input name="title" required placeholder="Ex.: software de vídeo para pequenos negócios"></label>
@@ -255,6 +710,104 @@ let producerEventFilters={country:"",language:"",category:"",date:""};
 // diferenciar maiúsculas/minúsculas). O filtro vive só nesta sessão de tela.
 let opportunityFilter = "";
 let campaignFilter = "";
+// ---------- Global Hunter — pesquisa automática ----------
+// O botão "PESQUISAR LANÇAMENTOS AGORA" chama GET /api/hunter/search no
+// backend (Worker), que consulta só fontes públicas sem login: Muncheye
+// (Atom), SureFire Launch, CBSnooper e Affiliate.wiki. WarriorPlus,
+// ClickBank e Digistore24 exigem conta e NÃO são consultados; JVZoo,
+// OfferVault e OTO Ledger não têm lista pública verificada. Nada é
+// inventado: sem comprovação na fonte, o campo fica "Não confirmado".
+// A classificação da pesquisa (B/C/DESCARTADO, nunca A) é calculada no
+// backend: B = venda estimada (preço × comissão) ≥ US$ 8 ou gravidade ≥ 50
+// com EPC ≥ 0,50; C = demais com nome confirmado; DESCARTADO = conteúdo
+// adulto/cassino/apostas. Autorização de tráfego pago nunca é confirmada
+// pela pesquisa — sempre "Não verificado" (AGUARDAR AUTORIZAÇÃO).
+let hunterFilters = { country: "", language: "", category: "", date: "" };
+let hunterSearching = false;
+let hunterSearchMessage = "";
+function hunterResultKey(r) {
+  const norm = (s) => String(s || "").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const n = norm(r.name), p = norm(r.producer);
+  return p ? `${n}|${p}` : `${n}|${norm(r.network)}`;
+}
+function hunterResultToOpportunity(r) {
+  const network = ["ClickBank", "JVZoo", "WarriorPlus", "Digistore24"].includes(r.network) ? r.network : "Outra";
+  const when = r.searchedAt ? new Date(r.searchedAt).toLocaleString("pt-BR") : "—";
+  return {
+    hunterResultId: r.id || hunterResultKey(r),
+    name: r.name, producer: r.producer || "", network, market: "Estados Unidos",
+    price: r.price ?? "", commission: r.commissionPct ?? "", epc: r.epc ?? "",
+    authorization: "Não verificado", evidenceUrl: r.sourceUrl || "", affiliateUrl: r.affiliateUrl || "",
+    notes: `Pesquisa automática em ${when} — fonte(s): ${(r.sources || [r.source]).filter(Boolean).join(", ")}. País não confirmado na página oficial; mercado inferido da rede/horário (EST). Classificação da pesquisa: ${r.classification}. Autorização de tráfego pago NÃO verificada — aguardar autorização escrita.`
+  };
+}
+function hunterAlreadySaved(r) {
+  return state.opportunities.some((o) => o.hunterResultId === (r.id || hunterResultKey(r)) || (o.name === r.name && o.producer === (r.producer || "")));
+}
+function hunterFilteredResults() {
+  return (state.hunterResults || []).filter((r) =>
+    (!hunterFilters.country || r.country === hunterFilters.country) &&
+    (!hunterFilters.language || r.language === hunterFilters.language) &&
+    (!hunterFilters.category || String(r.category || "").includes(hunterFilters.category)) &&
+    (!hunterFilters.date || String(r.launchDate || "").startsWith(hunterFilters.date)));
+}
+async function runHunterSearch() {
+  if (hunterSearching) return;
+  hunterSearching = true;
+  const btn = document.getElementById("hunterSearchButton");
+  if (btn) btn.disabled = true;
+  const refreshBtn = document.getElementById("hunterRefreshButton");
+  if (refreshBtn) refreshBtn.disabled = true;
+  const statusEl = document.getElementById("hunterSearchStatus");
+  if (statusEl) statusEl.textContent = "Pesquisando… consultando Muncheye, SureFire Launch, CBSnooper e Affiliate.wiki. Pode levar até 1 minuto.";
+  try {
+    const response = await fetchWithTimeout(`${state.settings.backendUrl}/api/hunter/search`, {}, 60000);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      hunterSearchMessage = response.status === 404
+        ? "Backend ainda não tem a pesquisa automática (endpoint /api/hunter/search não encontrado). Publique o Worker atualizado — nenhum dado foi inventado."
+        : `A pesquisa falhou (status ${response.status}). Nenhum resultado foi inventado; os resultados anteriores foram mantidos.`;
+    } else {
+      const prevKeys = new Set((state.hunterResults || []).map(hunterResultKey));
+      const oppKeys = new Set(state.opportunities.map((o) => o.hunterResultId).filter(Boolean));
+      const results = Array.isArray(data.results) ? data.results : [];
+      const newCount = results.filter((r) => !prevKeys.has(hunterResultKey(r)) && !oppKeys.has(r.id)).length;
+      state.hunterResults = results;
+      state.hunterSearches.unshift({ id: uid(), searchedAt: data.searchedAt || new Date().toISOString(), total: results.length, newCount, sources: Array.isArray(data.sources) ? data.sources : [] });
+      state.hunterSearches = state.hunterSearches.slice(0, 20);
+      const failed = (data.sources || []).filter((s) => s.status === "failed");
+      const notConsulted = (data.sources || []).filter((s) => s.status === "not_consulted");
+      hunterSearchMessage = `Pesquisa concluída: ${results.length} oportunidade(s) encontrada(s), ${newCount} nova(s).` +
+        (failed.length ? ` Fontes com falha (não consultadas): ${failed.map((s) => `${s.name} (${s.reason || "erro"})`).join("; ")}.` : "") +
+        (notConsulted.length ? ` Não consultadas (exigem login ou sem lista pública): ${notConsulted.map((s) => s.name).join(", ")}.` : "");
+      logActivity(`Pesquisa automática do Global Hunter: ${results.length} resultados, ${newCount} novos.`);
+      saveState(hunterSearchMessage);
+    }
+  } catch (error) {
+    hunterSearchMessage = fetchErrorMessage(error, "Não foi possível alcançar o backend de pesquisa. Verifique a conexão e a URL do backend em Relatórios.");
+  } finally {
+    hunterSearching = false;
+    render();
+  }
+}
+function hunterSaveResult(resultId) {
+  const r = (state.hunterResults || []).find((item) => (item.id || hunterResultKey(item)) === resultId);
+  if (!r) { toast("Resultado não encontrado."); return; }
+  if (r.classification === "DESCARTADO") { toast("Resultado descartado pela pesquisa; não foi salvo como oportunidade."); return; }
+  if (hunterAlreadySaved(r)) { toast("Esta oportunidade já está salva."); go("opportunities"); return; }
+  addRecord("opportunities", hunterResultToOpportunity(r), "Resultado da pesquisa automática salvo como oportunidade (AGUARDAR AUTORIZAÇÃO).");
+  go("opportunities");
+}
+function hunterSaveAllValid() {
+  const valid = (state.hunterResults || []).filter((r) => r.classification !== "DESCARTADO" && !hunterAlreadySaved(r));
+  if (!valid.length) { toast("Nenhum resultado válido novo para salvar."); return; }
+  valid.forEach((r) => {
+    state.opportunities.unshift({ id: uid(), createdAt: new Date().toISOString(), ...hunterResultToOpportunity(r) });
+  });
+  logActivity(`Pesquisa automática: ${valid.length} oportunidade(s) válida(s) salva(s).`);
+  saveState(`${valid.length} oportunidade(s) salva(s) da pesquisa automática. Todas aguardando autorização.`);
+  go("opportunities");
+}
 function matchesFilterText(text, query) {
   const q = String(query || "").trim().toLowerCase();
   return !q || String(text || "").toLowerCase().includes(q);
@@ -325,7 +878,7 @@ function renderOpportunities() {
         ${item.evidenceUrl ? `<p class="small">Evidência: <a href="${esc(item.evidenceUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.evidenceUrl)}</a></p>` : ""}
         ${item.affiliateUrl ? `<p class="small">Link cadastrado: <a href="${esc(item.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.affiliateUrl)}</a></p>` : ""}
         <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
-        <div class="actions"><button class="btn secondary" data-create-campaign="${item.id}">Preparar campanha pausada</button><button class="btn secondary" data-generate-presell="${item.id}">Gerar presell (rascunho)</button><button class="btn danger" data-delete="opportunities:${item.id}">Excluir</button></div>
+        <div class="actions"><button class="btn" data-generate-campaign="${item.id}">Gerar campanha completa (rascunho)</button><button class="btn secondary" data-create-campaign="${item.id}">Preparar campanha pausada</button><button class="btn secondary" data-generate-presell="${item.id}">Gerar presell (rascunho)</button><button class="btn danger" data-delete="opportunities:${item.id}">Excluir</button></div>
       </article>`;
     }).join("");
   return `
@@ -394,6 +947,140 @@ function renderProducerHub(items = state.opportunities) {
   return `<div class="section-head"><h2>Central de produtos por produtor</h2><span class="pill">${Object.keys(groups).length} produtor(es)</span></div><section class="grid">${cards}</section>`;
 }
 
+// ---------- Gerador de campanhas — fluxo passo a passo ----------
+// O assistente vive só na sessão de tela (não é persistido): o rascunho
+// só vira registro ao clicar em "Salvar campanha pausada" no passo 8.
+// Regenerar para a mesma oportunidade atualiza o mesmo rascunho.
+let campaignWizard = null;
+const WIZARD_STEPS = ["Selecionar oferta", "Analisar", "Palavras-chave", "Títulos", "Descrições", "Orçamento", "Prévia do anúncio", "Preparar campanha pausada"];
+function startCampaignWizard(opportunityId) {
+  const opportunity = state.opportunities.find((item) => item.id === opportunityId);
+  if (!opportunity) { toast("Oportunidade não encontrada."); return; }
+  campaignWizard = { opportunityId, step: 2, draft: generateCampaignDraft(opportunity), dailyBudget: "" };
+  go("campaigns");
+}
+function wizardOpportunity() {
+  return campaignWizard ? state.opportunities.find((item) => item.id === campaignWizard.opportunityId) : null;
+}
+function renderCampaignWizard() {
+  if (!campaignWizard) return "";
+  const opportunity = wizardOpportunity();
+  if (!opportunity) { campaignWizard = null; return ""; }
+  const draft = campaignWizard.draft;
+  const step = campaignWizard.step;
+  const nav = (label, target, primary) => `<button class="btn ${primary ? "" : "secondary"}" type="button" data-wizard-goto="${target}">${label}</button>`;
+  const stepNav = `<div class="toolbar">${step > 1 ? nav("← Voltar", step - 1) : ""}${step < 8 ? nav("Avançar →", step + 1, true) : ""}<button class="btn danger" type="button" data-wizard-cancel>Cancelar</button></div>`;
+  const stepsBar = WIZARD_STEPS.map((label, i) => `<span class="badge ${i + 1 === step ? "" : "warn"}" style="${i + 1 === step ? "" : "opacity:.6"}">${i + 1}. ${esc(label)}</span>`).join(" ");
+  let body = "";
+  if (step === 1) {
+    body = `<label>Oferta<select id="wizardOfferSelect">${state.opportunities.map((item) => `<option value="${item.id}" ${item.id === opportunity.id ? "selected" : ""}>${esc(item.name)} — ${esc(item.market)}</option>`).join("")}</select></label><p class="muted small">Trocar a oferta gera um novo rascunho a partir dos dados dela.</p>`;
+  } else if (step === 2) {
+    const calc = draft.calculator;
+    body = `
+      ${draft.blockedForSending ? `<div class="notice"><div class="notice-icon">!</div><div><b>${esc(draft.blockReason)}</b><p>O rascunho pode ser gerado e revisado localmente, mas o envio ao Google Ads fica bloqueado até a autorização escrita do produtor.</p></div></div>` : `<div class="notice"><div class="notice-icon">✓</div><div><b>Autorização escrita confirmada</b><p>Esta oferta pode seguir para validação no backend após sua aprovação local.</p></div></div>`}
+      <div class="kv"><span>Oferta</span><b>${esc(opportunity.name)}</b></div>
+      <div class="kv"><span>Produtor</span><b>${esc(opportunity.producer || "Não confirmado")}</b></div>
+      <div class="kv"><span>Preço</span><b>${hasEvidenceNumber(opportunity.price) ? money(opportunity.price) : "Não confirmado"}</b></div>
+      <div class="kv"><span>Comissão</span><b>${hasEvidenceNumber(opportunity.commission) ? `${esc(opportunity.commission)}%` : "Não confirmada"}</b></div>
+      <div class="kv"><span>Comissão por venda</span><b>${calc.commissionPerSaleLabel}</b></div>
+      <div class="kv"><span>EPC verificado</span><b>${hasEvidenceNumber(opportunity.epc) ? money(opportunity.epc) : "Não confirmado"}</b></div>
+      <div class="kv"><span>Autorização de tráfego pago</span><b>${esc(draft.authorization)}</b></div>
+      <div class="kv"><span>Destino (URL final)</span><b>${draft.destination ? esc(draft.destination) : "Não confirmado"}</b></div>
+      ${draft.destinationWarning ? `<p class="muted small">${esc(draft.destinationWarning)}</p>` : ""}
+      <div class="kv"><span>Ângulo / público</span><b>${esc(opportunity.angle || "Não confirmado")} · ${esc(opportunity.audience || "Não confirmado")}</b></div>
+      <p class="muted small">Campos "Não confirmado" ficam em branco no rascunho — nada é inventado.</p>`;
+  } else if (step === 3) {
+    body = draft.keywordGroups.map((group) => `
+      <h3>${esc(group.name)}</h3>
+      <p class="muted small">${esc(group.rationale)}</p>
+      ${group.keywords.length ? group.keywords.map((k) => `<div class="kv"><span>${esc(k.match)}</span><b>${esc(k.text)}</b></div>`).join("") : `<p class="muted small">Nenhuma palavra-chave neste grupo.</p>`}
+    `).join("");
+  } else if (step === 4) {
+    body = `<p class="muted small">15 títulos, todos com até 30 caracteres, sem promessas proibidas e sem brand bidding de terceiros.</p>` +
+      draft.headlines.map((h, i) => `<div class="kv"><span>Título ${i + 1}</span><b>${esc(h)} (${h.length}/30)</b></div>`).join("");
+  } else if (step === 5) {
+    body = `<p class="muted small">4 descrições, todas com até 90 caracteres.</p>` +
+      draft.descriptions.map((d, i) => `<div class="kv"><span>Descrição ${i + 1}</span><b>${esc(d)} (${d.length}/90)</b></div>`).join("");
+  } else if (step === 6) {
+    const calc = draft.calculator;
+    body = `
+      <label>Orçamento de teste (USD/dia)<input name="wizardBudget" type="number" min="0" step="0.01" inputmode="decimal" value="${esc(campaignWizard.dailyBudget || calc.dailyBudget)}"></label>
+      <p class="muted small">Teto de teste: US$ ${calc.budgetCap}/dia. Valores acima são barrados antes de salvar.</p>
+      ${calc.budgetBlocked ? `<div class="notice"><div class="notice-icon">!</div><div><b>Orçamento acima do teto</b><p>O valor pedido foi limitado a US$ ${calc.budgetCap}/dia.</p></div></div>` : ""}
+      <div class="kv"><span>Comissão por venda</span><b>${calc.commissionPerSaleLabel}</b></div>
+      <div class="kv"><span>CPA máximo (70% da comissão)</span><b>${calc.maxCpaLabel}</b></div>
+      <div class="kv"><span>Ponto de equilíbrio</span><b>${calc.breakEvenSalesPerPrice != null ? `${calc.breakEvenSalesPerPrice.toFixed(2)} vendas para cobrir o preço de uma venda` : "Não confirmado"}</b></div>
+      <div class="kv"><span>Vendas p/ cobrir 1 dia de teste</span><b>${calc.salesToCoverTestDay != null ? calc.salesToCoverTestDay.toFixed(2) : "Não confirmado"}</b></div>
+      <h3>CPC máximo por cenário de conversão</h3>
+      ${calc.cpcScenarios.map((s) => `<div class="kv"><span>Conversão ${s.conversionRatePct}%</span><b>${s.maxCpc != null ? money(s.maxCpc) : "Não confirmado"}</b></div>`).join("")}
+      <p class="muted small">${esc(calc.projectionLabel)} — a conversão real não é conhecida; os cenários acima são hipóteses declaradas, não dados.</p>`;
+  } else if (step === 7) {
+    const displayUrl = draft.destination ? draft.destination.replace(/^https?:\/\//, "").replace(/\/$/, "") : "URL a definir";
+    body = `
+      <p class="muted small">Prévia de como o anúncio responsivo pode aparecer na busca — textos gerados no passo 4 e 5.</p>
+      <article class="card" style="border:1px solid var(--hatch-widget-border, #ccc);padding:14px">
+        <p class="small" style="margin:0 0 4px"><b>Anúncio</b> · ${esc(displayUrl)}</p>
+        <h3 style="margin:0 0 6px">${esc(draft.headlines.slice(0, 3).join(" | "))}</h3>
+        <p class="muted small" style="margin:0">${esc(draft.descriptions[0] || "")}</p>
+        ${draft.descriptions[1] ? `<p class="muted small" style="margin:4px 0 0">${esc(draft.descriptions[1])}</p>` : ""}
+      </article>
+      <div class="kv"><span>URL final</span><b>${draft.destination ? esc(draft.destination) : "Não definida"}</b></div>
+      ${draft.destinationWarning ? `<p class="muted small">${esc(draft.destinationWarning)}</p>` : ""}
+      <p class="muted small">Sugestão de presell: ${draft.presellSuggestion ? "rascunho de presell pode ser gerado em Presell a partir desta oportunidade (nada publicado)." : "—"}</p>`;
+  } else {
+    body = `
+      ${draft.blockedForSending ? `<div class="notice"><div class="notice-icon">!</div><div><b>${esc(draft.blockReason)}</b><p>Salvar o rascunho é permitido; o envio ao Google Ads continua bloqueado e só acontece pelos botões "Validar no backend" e "Enviar pausada ao Google Ads", após sua aprovação local.</p></div></div>` : ""}
+      <div class="kv"><span>Nome</span><b>${esc(draft.name)}</b></div>
+      <div class="kv"><span>Status</span><b>PAUSADA (sempre)</b></div>
+      <div class="kv"><span>Rede</span><b>Somente Search — Display e parceiros desligados</b></div>
+      <div class="kv"><span>Orçamento</span><b>US$ ${draft.dailyBudget}/dia (teto US$ ${draft.budgetCap}/dia)</b></div>
+      <div class="kv"><span>Destino</span><b>${draft.destination ? esc(draft.destination) : "Não definido"}</b></div>
+      <div class="kv"><span>Palavras-chave</span><b>${draft.keywords.length} (${draft.keywordGroups.map((g) => g.id).join(", ")})</b></div>
+      <div class="kv"><span>Negativas</span><b>${draft.negatives.length} termos</b></div>
+      <div class="kv"><span>Anúncio</span><b>${draft.headlines.length} títulos · ${draft.descriptions.length} descrições</b></div>
+      <div class="kv"><span>Calculadora</span><b>Comissão/venda ${draft.calculator.commissionPerSaleLabel} · CPA máx. ${draft.calculator.maxCpaLabel} · ${esc(draft.calculator.projectionLabel)}</b></div>
+      <div class="toolbar"><button class="btn" type="button" data-wizard-save>Salvar campanha pausada</button></div>
+      <p class="muted small">Salvar aqui não envia nada ao Google Ads. O envio continua só pelos botões da campanha salva, com confirmação e aprovação local.</p>`;
+  }
+  return `<section class="panel" style="margin-top:18px">
+    <p class="eyebrow">GERADOR DE CAMPANHA COMPLETA — RASCUNHO</p>
+    <h2>Passo ${step} de 8: ${esc(WIZARD_STEPS[step - 1])}</h2>
+    <p class="muted small">${stepsBar}</p>
+    ${body}
+    ${stepNav}
+  </section>`;
+}
+function saveWizardCampaign() {
+  if (!campaignWizard?.draft) return;
+  const opportunity = wizardOpportunity();
+  if (!opportunity) { toast("Oportunidade não encontrada."); return; }
+  const budgetInput = document.querySelector('input[name="wizardBudget"]');
+  const requested = budgetInput ? Number(budgetInput.value) : campaignWizard.dailyBudget;
+  if (Number.isFinite(requested) && requested > testBudgetCap()) {
+    toast(`Orçamento acima do teto de teste (US$ ${testBudgetCap()}/dia). Ajuste antes de salvar.`);
+    return;
+  }
+  const draft = generateCampaignDraft(opportunity, { dailyBudget: Number.isFinite(requested) && requested > 0 ? requested : campaignWizard.dailyBudget });
+  const record = campaignDraftToRecord(draft);
+  const errors = validateCampaignLocal(record);
+  // Destino vazio é permitido no rascunho (aviso), mas não no envio: a
+  // validação de envio exige HTTPS. Aqui só barramos o que quebra o rascunho.
+  const blocking = errors.filter((e) => !e.startsWith("destino precisa ser uma URL HTTPS") && !e.startsWith("orçamento precisa ser maior que zero"));
+  if (blocking.length) { toast(`Revise o rascunho: ${blocking.join("; ")}.`); return; }
+  const existing = state.campaigns.find((c) => c.opportunityId === draft.opportunityId && c.generatedBy === "campaign-generator");
+  if (existing) {
+    Object.assign(existing, record, { id: existing.id, createdAt: existing.createdAt, status: "PAUSADA", humanApproved: false });
+    logActivity("Rascunho de campanha atualizado pelo gerador (sem duplicar).");
+    saveState("Rascunho de campanha atualizado. Continua pausado.");
+  } else {
+    state.campaigns.unshift({ id: uid(), createdAt: new Date().toISOString(), ...record });
+    logActivity("Rascunho de campanha gerado e salvo como pausado.");
+    saveState("Rascunho de campanha salvo como pausado.");
+  }
+  campaignWizard = null;
+  render();
+}
+
 function renderCampaigns() {
   const opportunityOptions = state.opportunities.map((item) => `<option value="${item.id}">${esc(item.name)}</option>`).join("");
   const filtered = state.campaigns.filter((item) => {
@@ -405,6 +1092,7 @@ function renderCampaigns() {
     return `<article class="card record">
       <div class="record-head"><div><h3>${esc(item.name)}</h3><p class="muted small">${esc(opportunity?.name || "Sem oportunidade vinculada")} · ${esc(item.market)}</p></div><span class="badge warn">PAUSADA</span></div>
       <div><div class="kv"><span>Orçamento planejado</span><b>${money(item.dailyBudget)}/dia</b></div><div class="kv"><span>Destino</span><b>${esc(item.destination || "Não definido")}</b></div><div class="kv"><span>Aprovação humana</span><b>${item.humanApproved ? "Registrada" : "Pendente"}</b></div></div>
+      ${item.generatedBy === "campaign-generator" ? `<div class="kv"><span>Gerador</span><b>${item.blockedForSending ? "BLOQUEADO PARA ENVIO — AGUARDAR AUTORIZAÇÃO" : "Rascunho gerado"}</b></div>${item.calculator ? `<div class="kv"><span>Comissão/venda</span><b>${item.calculator.commissionPerSale != null ? money(item.calculator.commissionPerSale) : "Não confirmada"}</b></div><div class="kv"><span>CPA máximo (70%)</span><b>${item.calculator.maxCpa != null ? money(item.calculator.maxCpa) : "Não confirmado"}</b></div><p class="muted small">${esc(item.calculator.projectionLabel || "")}</p>` : ""}<div class="actions"><button class="btn secondary" data-generate-campaign="${item.opportunityId}">Regenerar rascunho</button></div>` : ""}
       <p class="small"><b>Palavras-chave:</b> ${esc(item.keywords || "Não informadas")}</p>
       <p class="small"><b>Negativas:</b> ${esc(item.negatives || "Não informadas")}</p>
       <p class="muted small">${esc(item.notes || "Sem observações.")}</p>
@@ -415,6 +1103,7 @@ function renderCampaigns() {
   return `
     <p class="eyebrow">CAMPANHAS</p><h1>Google Ads pausado</h1>
     <p class="muted">Prepare estruturas para revisão humana. Não há botão de ativação e nenhuma conta real é alterada.</p>
+    ${renderCampaignWizard()}
     <form class="panel" id="campaignForm" style="margin-top:18px">
       <h2>Nova campanha pausada</h2>
       <label>Nome<input name="name" required placeholder="US_Search_NonBrand_Paused"></label>
@@ -513,8 +1202,9 @@ function renderMetricsPanel() {
       <h3 style="margin-top:14px">Google Ads (tempo real)</h3>
       <div class="kv"><span>Status</span><b>Não conectado</b></div>
       <p class="muted small">As métricas em tempo real dependem dos segredos do Google Ads no backend (GOOGLE_ADS_CLIENT_ID, GOOGLE_ADS_CLIENT_SECRET e GOOGLE_ADS_REFRESH_TOKEN), ainda não configurados. Sem eles, CPC, EPC, impressões e cliques não são mostrados. Use o botão abaixo para conferir o status no backend.</p>
-      <div class="toolbar"><button class="btn secondary" type="button" id="adsStatusButton">Verificar status no backend</button></div>
+      <div class="toolbar"><button class="btn secondary" type="button" id="adsStatusButton">Verificar status no backend</button><button class="btn secondary" type="button" id="adsMetricsButton">Consultar métricas (Google Ads)</button></div>
       <p id="adsStatusResult" class="muted small"></p>
+      <p id="adsMetricsResult" class="muted small">Métricas reais só aparecem após configurar os 4 segredos no backend. Sem eles, a consulta retorna 401/503 — nenhum valor é simulado.</p>
     </section>`;
 }
 
@@ -639,10 +1329,18 @@ function bindViewEvents() {
     render();
   }));
 
-  document.getElementById("calculatorForm")?.addEventListener("submit",e=>{e.preventDefault();const d=formData(e.target);const commission=Number(d.commission),conv=Number(d.conversion)/100,margin=Number(d.margin)/100;const cpa=commission*(1-margin);const cpc=cpa*conv;const sales=Number(d.budget)&&commission?Number(d.budget)/commission:0;document.getElementById("calculatorResult").textContent=`CPA máximo: US$ ${cpa.toFixed(2)} · CPC máximo: US$ ${cpc.toFixed(2)} · Ponto de equilíbrio do teste: ${sales.toFixed(2)} vendas.`;});
+  document.getElementById("calculatorForm")?.addEventListener("submit",e=>{e.preventDefault();const d=formData(e.target);const commission=Number(d.commission),conv=Number(d.conversion)/100,margin=Number(d.margin)/100;const cpa=commission*(1-margin);const cpc=cpa*conv;const sales=Number(d.budget)&&commission?Number(d.budget)/commission:0;document.getElementById("calculatorResult").textContent=`CPA máximo: US$ ${cpa.toFixed(2)} · CPC máximo: US$ ${cpc.toFixed(2)} · Ponto de equilíbrio do teste: ${sales.toFixed(2)} vendas. ESTIMATIVA — sem dados reais de CPC/conversão.`;});
   document.getElementById("linkGuardForm")?.addEventListener("submit",async e=>{e.preventDefault();const url=formData(e.target).url;const out=document.getElementById("linkGuardResult");if(!url.startsWith("https://")){out.textContent="Alerta: URL sem HTTPS/SSL.";return;}out.textContent="Verificando...";try{const r=await fetchWithTimeout(`${state.settings.backendUrl}/api/link-guard`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});const d=await r.json().catch(()=>({}));if(!r.ok){out.textContent="Backend Link Guard indisponível.";return;}const chain=Array.isArray(d.chain)?d.chain:[];out.textContent=`Status ${d.status ?? "—"} · destino final ${d.finalUrl || url} · ${chain.length} etapa(s). ${d.warning || ""}`.trim();}catch(error){out.textContent=fetchErrorMessage(error,"Não foi possível confirmar disponibilidade pelo backend.");}});
   const huntForm = document.getElementById("huntForm");
   huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
+  // Pesquisa automática do Global Hunter: botão destacado, atualizar, filtros,
+  // salvar resultado individual e salvar todas as válidas (nunca DESCARTADO).
+  document.getElementById("hunterSearchButton")?.addEventListener("click", runHunterSearch);
+  document.getElementById("hunterRefreshButton")?.addEventListener("click", runHunterSearch);
+  document.getElementById("hunterFilterForm")?.addEventListener("submit", (event) => { event.preventDefault(); hunterFilters = formData(event.target); render(); });
+  document.getElementById("hunterFilterClear")?.addEventListener("click", () => { hunterFilters = { country: "", language: "", category: "", date: "" }; render(); });
+  document.getElementById("hunterSaveAllButton")?.addEventListener("click", hunterSaveAllValid);
+  document.querySelectorAll("[data-save-hunter-result]").forEach((button) => button.addEventListener("click", () => hunterSaveResult(button.dataset.saveHunterResult)));
   const producerEventForm=document.getElementById("producerEventForm");
   producerEventForm?.addEventListener("submit",(event)=>{event.preventDefault();const record=formData(producerEventForm);if(state.producerEvents.some(i=>producerEventKey(i)===producerEventKey(record))){toast("Cadastro já existe; não foi duplicado.");return;}addRecord("producerEvents",record,"Produtor/evento salvo no Radar.");});
   const wordpressImportForm=document.getElementById("wordpressImportForm");
@@ -667,6 +1365,45 @@ function bindViewEvents() {
 
   const opportunityForm = document.getElementById("opportunityForm");
   opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(opportunityForm); data.isMainFocus = Boolean(data.isMainFocus); if (data.isMainFocus) state.opportunities.forEach((item) => { item.isMainFocus = false; }); addRecord("opportunities", data, "Oportunidade salva."); });
+  document.querySelectorAll("[data-generate-campaign]").forEach((button) => button.addEventListener("click", () => startCampaignWizard(button.dataset.generateCampaign)));
+  document.querySelectorAll("[data-generate-campaign-hunter]").forEach((button) => button.addEventListener("click", () => {
+    const r = (state.hunterResults || []).find((item) => (item.id || hunterResultKey(item)) === button.dataset.generateCampaignHunter);
+    if (!r) { toast("Resultado não encontrado."); return; }
+    let opp = state.opportunities.find((o) => o.hunterResultId === (r.id || hunterResultKey(r)) || (o.name === r.name && o.producer === (r.producer || "")));
+    if (!opp) {
+      opp = { id: uid(), createdAt: new Date().toISOString(), ...hunterResultToOpportunity(r) };
+      state.opportunities.unshift(opp);
+      logActivity("Resultado da pesquisa automática salvo como oportunidade (AGUARDAR AUTORIZAÇÃO).");
+      saveState();
+    }
+    startCampaignWizard(opp.id);
+  }));
+  // Assistente de campanha: navegação entre passos, troca de oferta,
+  // salvar rascunho pausado (com dedup) e cancelar.
+  document.querySelectorAll("[data-wizard-goto]").forEach((button) => button.addEventListener("click", () => {
+    if (!campaignWizard) return;
+    if (campaignWizard.step === 6) {
+      const input = document.querySelector('input[name="wizardBudget"]');
+      if (input && Number(input.value) > 0) {
+        campaignWizard.dailyBudget = Number(input.value);
+        const opp = wizardOpportunity();
+        if (opp) campaignWizard.draft = generateCampaignDraft(opp, { dailyBudget: campaignWizard.dailyBudget });
+      }
+    }
+    campaignWizard.step = Number(button.dataset.wizardGoto);
+    render();
+  }));
+  document.getElementById("wizardOfferSelect")?.addEventListener("change", (event) => {
+    const opp = state.opportunities.find((item) => item.id === event.target.value);
+    if (!opp || !campaignWizard) return;
+    campaignWizard.opportunityId = opp.id;
+    campaignWizard.draft = generateCampaignDraft(opp);
+    campaignWizard.dailyBudget = "";
+    campaignWizard.step = 2;
+    render();
+  });
+  document.querySelector("[data-wizard-save]")?.addEventListener("click", saveWizardCampaign);
+  document.querySelector("[data-wizard-cancel]")?.addEventListener("click", () => { campaignWizard = null; render(); });
   document.querySelectorAll("[data-create-campaign]").forEach((button) => button.addEventListener("click", () => {
     const opportunity = state.opportunities.find((item) => item.id === button.dataset.createCampaign);
     if (!opportunity) return;
@@ -674,23 +1411,10 @@ function bindViewEvents() {
     go("campaigns");
   }));
 
-  // Validação no cliente ANTES de pedir a chave da API: orçamento>0, URL HTTPS,
-  // keywords, 3–15 títulos (≤30 caracteres) e 2–4 descrições (≤90 caracteres).
-  function validateCampaignLocal(item) {
-    const errors = [];
-    const lines = (value) => String(value || "").split(/\n|,/).map((entry) => entry.trim()).filter(Boolean);
-    if (!(Number(item.dailyBudget) > 0)) errors.push("orçamento precisa ser maior que zero");
-    if (Number(item.dailyBudget) > testBudgetCap()) errors.push(`orçamento de teste acima do teto de US$ ${testBudgetCap()}/dia`);
-    if (!/^https:\/\//.test(item.destination || "")) errors.push("destino precisa ser uma URL HTTPS");
-    if (!lines(item.keywords).length) errors.push("informe ao menos uma palavra-chave");
-    const headlines = lines(item.headlines);
-    if (headlines.length < 3 || headlines.length > 15) errors.push("títulos: de 3 a 15");
-    if (headlines.some((h) => h.length > 30)) errors.push("título acima de 30 caracteres");
-    const descriptions = lines(item.descriptions);
-    if (descriptions.length < 2 || descriptions.length > 4) errors.push("descrições: de 2 a 4");
-    if (descriptions.some((d) => d.length > 90)) errors.push("descrição acima de 90 caracteres");
-    return errors;
-  }
+  // Validação local antes de pedir a chave da API: validateCampaignLocal
+  // (global, junto ao gerador) — orçamento>0, dentro do teto, URL HTTPS,
+  // keywords, 3–15 títulos (≤30 caracteres), 2–4 descrições (≤90) e
+  // nenhum termo bloqueado nos textos.
 
   async function campaignApi(item, path) {
     const base = state.settings.backendUrl;
@@ -719,7 +1443,7 @@ function bindViewEvents() {
     if (item && confirm("Criar esta campanha no Google Ads somente como PAUSADA? Nenhum anúncio será ativado.")) campaignApi(item, "/api/google-ads/campaigns/create-paused");
   }));
   const campaignForm = document.getElementById("campaignForm");
-  campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(campaignForm); if (Number(data.dailyBudget) > testBudgetCap()) { toast(`Orçamento acima do teto de teste (US$ ${testBudgetCap()}/dia). Ajuste antes de salvar.`); return; } addRecord("campaigns", { ...data, status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
+  campaignForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(campaignForm); if (Number(data.dailyBudget) > testBudgetCap()) { toast(`Orçamento acima do teto de teste (US$ ${testBudgetCap()}/dia). Ajuste antes de salvar.`); return; } const blockedFound = containsBlockedTerm([data.headlines, data.descriptions, data.ads, data.notes].filter(Boolean).join("\n")); if (blockedFound.length) { toast(`Termo bloqueado nos textos: ${[...new Set(blockedFound)].join(", ")}. Remova antes de salvar.`); return; } addRecord("campaigns", { ...data, status: "PAUSADA", humanApproved: false }, "Campanha salva como pausada."); });
   document.querySelectorAll("[data-toggle-approval]").forEach((button) => button.addEventListener("click", () => {
     const campaign = state.campaigns.find((item) => item.id === button.dataset.toggleApproval);
     if (!campaign) return;
@@ -761,6 +1485,33 @@ function bindViewEvents() {
       result.textContent = data.configured ? "Google Ads configurado no backend." : `Google Ads não conectado. Faltando no backend: ${(data.missing || []).join(", ") || "verificação indisponível"}.`;
     } catch (error) {
       result.textContent = fetchErrorMessage(error, "Não foi possível alcançar o backend. Google Ads continua não conectado.");
+    }
+  });
+
+  document.getElementById("adsMetricsButton")?.addEventListener("click", async () => {
+    const result = document.getElementById("adsMetricsResult");
+    const base = state.settings.backendUrl;
+    if (!base) { result.textContent = "Salve primeiro a URL HTTPS da API em Relatórios."; return; }
+    const apiKey = prompt("Chave da KAREN (X-Karen-Api-Key) para consultar as métricas. Ela é usada só nesta ação e não fica salva.");
+    if (!apiKey) { result.textContent = "Consulta cancelada. Nenhuma métrica foi mostrada."; return; }
+    result.textContent = "Consultando métricas reais no Google Ads (últimos 30 dias)…";
+    try {
+      const response = await fetchWithTimeout(`${base}/api/google-ads/metrics`, { headers: { "X-Karen-Api-Key": apiKey } });
+      const data = await response.json().catch(() => ({}));
+      if (response.status === 401) { result.textContent = "Não autorizado (401): chave inválida. Nenhuma métrica mostrada."; return; }
+      if (response.status === 503) { result.textContent = `Integração não configurada (503). Faltando no backend: ${(data.missing || []).join(", ") || "segredos"}. Nenhuma métrica simulada.`; return; }
+      if (!response.ok) { result.textContent = `Google Ads recusou a leitura (${response.status}). Nenhuma métrica mostrada.`; return; }
+      // O Worker devolve { readOnly:true, period:"LAST_30_DAYS", metrics:{ results:[{ campaign:{id,name,status}, metrics:{impressions,clicks,cost_micros,conversions} }] } }
+      const raw = data.metrics || {};
+      const rows = Array.isArray(raw.results) ? raw.results : (Array.isArray(raw) ? raw : []);
+      if (!rows.length) { result.textContent = "Leitura real concluída: nenhuma campanha com métricas nos últimos 30 dias (ou nenhuma campanha na conta)."; return; }
+      result.textContent = rows.map((r) => {
+        const c = r.campaign || {}; const m = r.metrics || {};
+        const cost = m.cost_micros != null ? `US$ ${(Number(m.cost_micros) / 1000000).toFixed(2)}` : "—";
+        return `${c.name || c.id || "Campanha"} (${c.status || "—"}): ${m.impressions ?? "—"} impressões · ${m.clicks ?? "—"} cliques · custo ${cost} · conversões ${m.conversions ?? "—"}`;
+      }).join(" | ");
+    } catch (error) {
+      result.textContent = fetchErrorMessage(error, "Não foi possível alcançar o backend. Nenhuma métrica mostrada.");
     }
   });
 
