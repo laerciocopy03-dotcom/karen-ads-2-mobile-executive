@@ -1,5 +1,5 @@
 const STORAGE_KEY = "karen-ads-2-mobile-executive-v1";
-const routes = ["executive", "hunter", "opportunities", "campaigns", "presell", "reports", "flook"];
+const routes = ["executive", "hunter", "adlibrary", "meta-intelligence", "opportunities", "campaigns", "presell", "reports", "flook"];
 const markets = ["Estados Unidos", "Reino Unido", "Canadá", "Austrália", "Alemanha / DACH", "Espanha / América Latina", "Japão", "Outro"];
 let deferredInstallPrompt = null;
 
@@ -10,6 +10,7 @@ const emptyState = () => ({
   hunts: [],
   hunterSearches: [],
   hunterResults: [],
+  adLibrarySearches: [],
   producerEvents: [],
   flookTasks: [],
   flookInbox: [],
@@ -17,7 +18,7 @@ const emptyState = () => ({
   settings: { backendUrl: "https://karen-google-ads-api.laerciocopy03.workers.dev", wordpressUrl: "https://featuredproducts2.com", testBudgetCapUsd: 10 }
 });
 
-const COLLECTIONS = ["opportunities", "campaigns", "presells", "hunts", "hunterSearches", "hunterResults", "producerEvents", "flookTasks", "flookInbox", "activity"];
+const COLLECTIONS = ["opportunities", "campaigns", "presells", "hunts", "hunterSearches", "hunterResults", "adLibrarySearches", "producerEvents", "flookTasks", "flookInbox", "activity"];
 // Valida o estado carregado: coleções precisam ser arrays; se corrompido,
 // volta ao padrão vazio em vez de quebrar a tela. Campanhas sempre PAUSADA.
 function normalizeState(parsed) {
@@ -715,6 +716,462 @@ function executiveBlockedCount(results) {
   const oppBlocked = state.opportunities.filter((o) => o.authorization !== "Autorização escrita confirmada").length;
   return { hunterBlocked, oppBlocked, total: hunterBlocked + oppBlocked };
 }
+// ---------- Biblioteca de Anúncios (v22) ----------
+// A Biblioteca de Anúncios da Meta (Facebook/Instagram) é pública e
+// sem login; o Google Ads Transparency Center também é público.
+// NÃO existe API gratuita da Meta Ads Library sem app aprovado, e a
+// página da Biblioteca é JS — fetch simples não devolve a lista de
+// anúncios. Por isso a KAREN NÃO lê os anúncios automaticamente: ela
+// só monta os links de busca; a leitura acontece na própria Biblioteca,
+// aberta no navegador do celular. Lá aparecem anunciante/página, data
+// de início ("Started running on"), texto, mídia e link de destino —
+// é de lá que saem link e data de lançamento. Nada aqui é inventado:
+// preço, comissão e data sem comprovação ficam "Não confirmado".
+// Funções puras e testáveis; espelham buildAdLibraryLinks do Worker.
+const AD_LIBRARY_COUNTRIES = ["BR", "US", "GB", "CA", "AU", "DE", "ALL"];
+const AD_LIBRARY_KINDS = ["Webinar", "Workshop", "Live", "Lançamento", "Curso", "Masterclass", "Desafio"];
+const AD_LIBRARY_QUICK = [
+  { term: "webinar", country: "BR" },
+  { term: "webinar", country: "US" },
+  { term: "workshop", country: "BR" },
+  { term: "workshop", country: "US" },
+  { term: "live", country: "BR" },
+  { term: "live", country: "US" },
+  { term: "masterclass gratuita", country: "BR" },
+  { term: "masterclass gratuita", country: "US" },
+  { term: "desafio gratuito", country: "BR" },
+  { term: "desafio gratuito", country: "US" }
+];
+function buildAdLibraryMetaUrl({ term = "", country = "BR", exact = false, status = "active" } = {}) {
+  const q = String(term || "").trim();
+  const searchTerm = exact && q ? `"${q}"` : q;
+  const params = new URLSearchParams({
+    active_status: status === "all" ? "all" : "active",
+    ad_type: "all",
+    country: AD_LIBRARY_COUNTRIES.includes(country) ? country : "BR",
+    media_type: "all",
+    q: searchTerm,
+    search_type: exact ? "keyword_exact_phrase" : "keyword_unordered"
+  });
+  return `https://www.facebook.com/ads/library/?${params.toString()}`;
+}
+function buildAdLibraryGoogleUrl({ country = "BR" } = {}) {
+  // O Transparency Center não aceita busca por palavra-chave na URL:
+  // abre o centro (com a região, quando informada) e o termo é buscado
+  // lá dentro, por anunciante ou palavra-chave.
+  const region = AD_LIBRARY_COUNTRIES.includes(country) && country !== "ALL" ? country : "";
+  return region ? `https://adstransparency.google.com/?region=${region}` : "https://adstransparency.google.com/";
+}
+function buildAdLibraryLinks(input = {}) {
+  const term = String(input.term || "").trim();
+  const kind = AD_LIBRARY_KINDS.includes(input.kind) ? input.kind : "";
+  const country = AD_LIBRARY_COUNTRIES.includes(input.country) ? input.country : "BR";
+  const exact = input.exact === true || input.exact === "true";
+  const status = input.status === "all" ? "all" : "active";
+  const effectiveTerm = term || kind;
+  return {
+    term: effectiveTerm,
+    kind,
+    country,
+    exact,
+    status,
+    metaUrl: buildAdLibraryMetaUrl({ term: effectiveTerm, country, exact, status }),
+    googleUrl: buildAdLibraryGoogleUrl({ country }),
+    note: "A KAREN não lê os anúncios automaticamente — os resultados aparecem na Biblioteca. Anote o anunciante, a data de início e o link de destino de cada anúncio que interessar, e salve como Oportunidade."
+  };
+}
+// Última busca montada nesta sessão (não persistida sozinha — o registro
+// vai para state.adLibrarySearches ao buscar). Termo pré-preenchido para
+// a tela de Oportunidades (só o nome; preço/comissão ficam "Não confirmado").
+let adLibraryLastSearch = null;
+let adLibraryPrefill = "";
+function adLibraryRunSearch(input) {
+  const links = buildAdLibraryLinks(input);
+  if (!links.term) { toast("Informe um termo ou escolha um tipo de lançamento."); return null; }
+  adLibraryLastSearch = { ...links, searchedAt: new Date().toISOString() };
+  const record = { id: uid(), term: links.term, kind: links.kind, country: links.country, exact: links.exact, status: links.status, metaUrl: links.metaUrl, googleUrl: links.googleUrl, searchedAt: adLibraryLastSearch.searchedAt };
+  state.adLibrarySearches.unshift(record);
+  state.adLibrarySearches = state.adLibrarySearches.slice(0, 10);
+  logActivity(`Biblioteca de Anúncios: busca por "${links.term}" (${links.country}).`);
+  saveState();
+  return adLibraryLastSearch;
+}
+function renderAdLibrary() {
+  const last = adLibraryLastSearch;
+  const history = (state.adLibrarySearches || []).slice(0, 10);
+  const quick = AD_LIBRARY_QUICK.map((q) => `<button class="btn secondary" data-adlibrary-quick="${esc(q.term)}|${esc(q.country)}">${esc(q.term)} · ${esc(q.country)}</button>`).join("");
+  return `
+    <p class="eyebrow">BIBLIOTECA DE ANÚNCIOS</p><h1>Buscar lançamentos nos anúncios</h1>
+    <p class="muted">A Biblioteca de Anúncios da Meta (Facebook e Instagram) é pública e sem login — a KAREN monta a busca e abre na Biblioteca. Lá aparecem o anunciante, a <b>data de início do anúncio</b>, o texto, a mídia e o <b>link de destino</b>. É de lá que saem o link e a data de lançamento — a KAREN não inventa nenhum dos dois.</p>
+    <section class="notice"><div class="notice-icon">!</div><div><b>A KAREN não lê os anúncios automaticamente</b><p>Os resultados aparecem na Biblioteca, no navegador do celular. Anote o anunciante, a data de início e o link de destino de cada anúncio que interessar, e salve como Oportunidade. Preço, comissão e data sem comprovação ficam "Não confirmado".</p></div></section>
+    <form class="panel" id="adLibraryForm" style="margin-top:18px">
+      <h2>Montar busca na Biblioteca</h2>
+      <label>Termo de busca<input name="term" placeholder="Ex.: webinar de emagrecimento" value="${last ? esc(last.term) : ""}"></label>
+      <div class="form-grid">
+        <label>País<select name="country">${optionList(AD_LIBRARY_COUNTRIES, last ? last.country : "BR")}</select></label>
+        <label>Tipo de lançamento<select name="kind">${optionList(["", ...AD_LIBRARY_KINDS], last ? last.kind : "")}</select></label>
+        <label>Status dos anúncios<select name="status">${optionList(["active", "all"], last ? last.status : "active")}</select></label>
+      </div>
+      <label class="check"><input type="checkbox" name="exact" ${last && last.exact ? "checked" : ""}> Busca exata (frase inteira, entre aspas)</label>
+      <p class="muted small">Sem termo, a busca usa o tipo de lançamento escolhido. Status "active" mostra só anúncios ativos; "all" mostra também os encerrados.</p>
+      <button class="btn">Montar links de busca</button>
+    </form>
+    ${last ? `<section class="panel" style="margin-top:18px">
+      <p class="eyebrow">BUSCA PRONTA — ${esc(last.term)} · ${esc(last.country)}</p>
+      <h3>Abrir na Biblioteca</h3>
+      <p class="muted small">Montada às ${formatBRT(last.searchedAt)} · ${last.exact ? "frase exata" : "qualquer ordem"} · ${last.status === "all" ? "todos os anúncios" : "só ativos"}${last.kind ? ` · tipo: ${esc(last.kind)}` : ""}.</p>
+      <div class="toolbar"><a class="btn" href="${esc(last.metaUrl)}" target="_blank" rel="noopener noreferrer">Abrir na Biblioteca da Meta</a><a class="btn secondary" href="${esc(last.googleUrl)}" target="_blank" rel="noopener noreferrer">Abrir no Google Ads Transparency</a></div>
+      <label>URL da Biblioteca (copiável)<input readonly value="${esc(last.metaUrl)}" onclick="this.select()"></label>
+      <p class="muted small">No Google Ads Transparency, busque o termo lá dentro — a URL dele não aceita palavra-chave. Anote de cada anúncio: anunciante, data de início e link de destino.</p>
+      <div class="toolbar"><button class="btn secondary" data-adlibrary-to-opportunity="${esc(last.term)}">Salvar como oportunidade</button></div>
+      <p class="muted small">Abre a tela de Oportunidades com o termo pré-preenchido no nome. Preço e comissão ficam "Não confirmado" até você verificar na página oficial.</p>
+    </section>` : ""}
+    <div class="section-head"><h2>Buscas rápidas</h2><span class="pill">BR e US</span></div>
+    <section class="panel"><p class="muted small">Webinários, workshops, lives, masterclasses e desafios — no Brasil e nos Estados Unidos. Toque para montar e abrir a busca.</p><div class="toolbar">${quick}</div></section>
+    <div class="section-head"><h2>Últimas buscas</h2><span class="pill">${history.length} registro(s)</span></div>
+    <section class="grid">${history.length ? history.map((s) => `<article class="card record">
+      <div class="record-head"><div><h3>${esc(s.term)}</h3><p class="muted small">${esc(s.country)} · ${s.exact ? "frase exata" : "qualquer ordem"} · ${s.status === "all" ? "todos" : "ativos"}${s.kind ? ` · ${esc(s.kind)}` : ""}</p></div></div>
+      <p class="muted small">Busca feita em ${formatBRT(s.searchedAt)}.</p>
+      <div class="actions"><a class="btn" href="${esc(s.metaUrl)}" target="_blank" rel="noopener noreferrer">Reabrir na Biblioteca</a><button class="btn secondary" data-adlibrary-to-opportunity="${esc(s.term)}">Salvar como oportunidade</button><button class="btn danger" data-delete="adLibrarySearches:${s.id}">Excluir</button></div>
+    </article>`).join("") : empty("Nenhuma busca na Biblioteca ainda", "Monte uma busca acima ou use uma busca rápida.")}</section>`;
+}
+
+// ---------- Meta Ads Intelligence (v23) ----------
+// Cruza os lançamentos das fontes públicas (Hunter) com a Biblioteca de
+// Anúncios da Meta para validação manual. Limite honesto: a Meta Ads
+// Library é pública sem login, mas NÃO devolve lista estruturada por
+// fetch simples e não há API gratuita sem app aprovado — a KAREN NÃO lê
+// os anúncios automaticamente e NÃO faz scraping: ela monta o link de
+// busca da Biblioteca (v22) e a leitura acontece na própria Biblioteca.
+// Fonte de dados: GET /api/meta-intelligence no backend (mesma base do
+// Hunter); se indisponível/404, os resultados locais do Hunter são
+// classificados localmente por tipo de evento. Nada é inventado: campo
+// sem comprovação fica "Não confirmado"; sem autorização escrita, tudo
+// nasce BLOQUEADO PARA ENVIO — AGUARDAR AUTORIZAÇÃO.
+const META_EVENT_TYPES = ["Webinar", "Workshop", "Live", "Desafio", "Lançamento", "Curso", "Masterclass", "Summit", "Bootcamp"];
+// Mesma ordem e mesmas palavras-chave do metaClassifyEventType do
+// Worker, para a classificação local bater com a do backend (ex.:
+// "Copywriting Workshop — 3-Day Challenge" é Workshop, não Desafio).
+const META_EVENT_KEYWORDS = [
+  { type: "Masterclass", patterns: ["masterclass"] },
+  { type: "Summit", patterns: ["summit", "congresso"] },
+  { type: "Bootcamp", patterns: ["bootcamp"] },
+  { type: "Workshop", patterns: ["workshop"] },
+  { type: "Webinar", patterns: ["webinar", "webinario"] },
+  { type: "Live", patterns: ["live", "ao vivo"] },
+  { type: "Desafio", patterns: ["challenge", "desafio"] },
+  { type: "Curso", patterns: ["curso", "course", "treinamento", "training"] },
+  { type: "Lançamento", patterns: ["lancamento", "launch"] }
+];
+// Rótulo de exibição do eventType que vem do backend (minúsculo:
+// "webinar", "lançamento", ...) para o formato da tela ("Webinar").
+const META_EVENT_TYPE_LABELS = { webinar: "Webinar", workshop: "Workshop", live: "Live", desafio: "Desafio", "lançamento": "Lançamento", curso: "Curso", masterclass: "Masterclass", summit: "Summit", bootcamp: "Bootcamp" };
+function metaEventTypeLabel(value) {
+  const raw = String(value || "").trim();
+  if (META_EVENT_TYPES.includes(raw)) return raw;
+  return META_EVENT_TYPE_LABELS[raw.toLowerCase()] || "Lançamento";
+}
+// Classificação local por palavras-chave no nome/categoria. A
+// comparação é por palavra inteira (não substring) para não classificar
+// "Delivery" como Live nem "Launch" dentro de outra palavra; frases
+// ("ao vivo") são checadas com espaços. Todo resultado do Hunter é um
+// lançamento, então o fallback é "Lançamento" (nunca "Não classificado"
+// inventado como tipo de evento).
+function classifyMetaEventType(item) {
+  const raw = ` ${String(item?.name || "")} ${String(item?.category || "")} `.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const words = new Set(raw.split(/[^a-z0-9]+/).filter(Boolean));
+  for (const entry of META_EVENT_KEYWORDS) {
+    if (entry.patterns.some((p) => p.includes(" ") ? raw.includes(` ${p} `) : words.has(p))) return entry.type;
+  }
+  return "Lançamento";
+}
+const META_COUNTRY_NAMES = { "Estados Unidos": "US", "Reino Unido": "GB", "Canadá": "CA", "Austrália": "AU", "Alemanha": "DE", "Alemanha / DACH": "DE", "Brasil": "BR", "Espanha": "ES", "Japão": "JP" };
+function metaCountryCode(country) {
+  const raw = String(country || "").trim();
+  if (AD_LIBRARY_COUNTRIES.includes(raw)) return raw;
+  if (META_COUNTRY_NAMES[raw]) return META_COUNTRY_NAMES[raw];
+  return "ALL"; // país não confirmado: busca sem restringir o país
+}
+function metaAdLibraryUrl(item) {
+  // O backend já devolve o link montado (metaAdUrl); sem ele, a KAREN
+  // monta localmente com a mesma regra da v22.
+  if (item.adUrl) return item.adUrl;
+  return buildAdLibraryMetaUrl({ term: item.name || "", country: metaCountryCode(item.country), exact: false, status: "active" });
+}
+// Normaliza um item do backend para o mesmo formato dos itens locais —
+// campos ausentes viram "" / null e são exibidos como "Não confirmado".
+// O backend (v23) devolve: name, producer, country, language,
+// affiliatePlatform, network, metaAdUrl, destinationPage, affiliateUrl
+// (podendo ser a string "Não confirmado"), price, commissionPct,
+// launchDate, eventType em minúsculo, isFreeEvent, authorization,
+// lastCheckedAt, sources, confidence ("alto"/"médio"/"baixo") e
+// classification. "Não confirmado" nunca vira URL nem valor.
+function normalizeMetaItem(raw) {
+  const item = raw && typeof raw === "object" ? raw : {};
+  const cleanUrl = (v) => { const s = String(v || "").trim(); return s && s !== "Não confirmado" ? s : ""; };
+  const cleanText = (v) => { const s = String(v || "").trim(); return s && s !== "Não confirmado" ? s : ""; };
+  return {
+    id: item.id || hunterResultKey(item),
+    hunterResultId: item.hunterResultId || item.id || hunterResultKey(item),
+    name: cleanText(item.name),
+    producer: cleanText(item.producer),
+    country: cleanText(item.country),
+    language: cleanText(item.language),
+    platform: cleanText(item.affiliatePlatform) || cleanText(item.network),
+    eventType: item.eventType ? metaEventTypeLabel(item.eventType) : classifyMetaEventType(item),
+    isFreeEvent: item.isFreeEvent === true,
+    launchDate: item.launchDate || "",
+    price: item.price ?? null,
+    commissionPct: item.commissionPct ?? null,
+    epc: item.epc ?? null,
+    authorization: item.authorization || "Não verificado",
+    adUrl: cleanUrl(item.metaAdUrl),
+    affiliateUrl: cleanUrl(item.affiliateUrl),
+    productUrl: cleanUrl(item.destinationPage) || cleanUrl(item.productUrl),
+    sourceUrl: cleanUrl(item.sourceUrl),
+    sources: Array.isArray(item.sources) ? item.sources : (item.source ? [item.source] : []),
+    confidence: item.confidence || "",
+    lastChecked: item.lastCheckedAt || item.lastChecked || item.searchedAt || ""
+  };
+}
+// CPA máximo = 70% da comissão confirmada por venda. Sem comissão
+// confirmada, não há cálculo — frase exata, sem inventar número.
+function metaItemCpaLabel(item) {
+  if (hasEvidenceNumber(item.price) && hasEvidenceNumber(item.commissionPct)) {
+    return money(Number(item.price) * Number(item.commissionPct) / 100 * 0.7);
+  }
+  return "Não calculado — comissão não confirmada";
+}
+// Grau de confiança derivado só das evidências presentes — nunca
+// afirma certeza que não existe. Quando o backend informa confidence
+// ("alto"/"médio"/"baixo", calculado de fontes + campos confirmados),
+// ele é usado; senão, a mesma regra é aplicada localmente.
+function metaItemConfidence(item) {
+  const fromBackend = String(item.confidence || "").toLowerCase();
+  if (fromBackend === "alto") return "Alto — várias fontes e preço, comissão, link e data confirmados";
+  if (fromBackend === "médio" || fromBackend === "medio") return "Médio — parte dos dados confirmada na fonte";
+  if (fromBackend === "baixo") return "Baixo — dados não confirmados; validar na Biblioteca e na página oficial";
+  const authorized = item.authorization === "Autorização escrita confirmada";
+  if (authorized && hasEvidenceNumber(item.price) && hasEvidenceNumber(item.commissionPct)) return "Alto — preço, comissão e autorização confirmados";
+  if (hasEvidenceNumber(item.price) || hasEvidenceNumber(item.commissionPct) || item.affiliateUrl) return "Médio — parte dos dados confirmada na fonte";
+  return "Baixo — dados não confirmados; validar na Biblioteca e na página oficial";
+}
+// Itens locais: resultados do Hunter (nunca DESCARTADO), classificados
+// por tipo de evento com as mesmas palavras-chave.
+function metaIntelligenceLocalItems() {
+  const data = hunterEffectiveData();
+  return data.results
+    .filter((r) => r.classification !== "DESCARTADO")
+    .map((r) => normalizeMetaItem({ ...r, platform: r.network || "", lastChecked: data.lastSearchAt || "" }));
+}
+let backendMeta = { status: "unknown", fetchedAt: null, items: [], error: null, httpStatus: null };
+let backendMetaLoading = false;
+let backendMetaLastAttemptAt = 0;
+// Busca GET /api/meta-intelligence no Worker (mesma base de
+// /api/google-ads/status). Só leitura, sem chave, timeout de 15 s.
+// Falha (404/503/rede/timeout) NÃO quebra a tela: marca unavailable e
+// a tela segue com os itens locais do Hunter. Re-renderiza a rota
+// atual ao concluir. Limitada a 1 tentativa a cada 5 minutos
+// (force=true ignora o limite — uso manual).
+async function loadBackendMetaIntelligence(force = false) {
+  const base = (state.settings.backendUrl || "").replace(/\/$/, "");
+  if (!base) {
+    backendMeta = { ...backendMeta, status: "unavailable", error: "URL do backend não configurada" };
+    return backendMeta;
+  }
+  if (backendMetaLoading) return backendMeta;
+  if (!force && Date.now() - backendMetaLastAttemptAt < BACKEND_HUNTER_CACHE_MS) return backendMeta;
+  backendMetaLoading = true;
+  backendMetaLastAttemptAt = Date.now();
+  try {
+    const response = await fetchWithTimeout(`${base}/api/meta-intelligence`, {}, 15000);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      backendMeta = { status: "unavailable", fetchedAt: new Date().toISOString(), items: [], error: data.error || `HTTP ${response.status}`, httpStatus: response.status };
+    } else {
+      // Resposta real do Worker (v23): { results, byEventType, metrics,
+      // upcoming7d, cron, nextSearchAt, lastSearchAt, lastSearch,
+      // generatedAt, source: "meta-intelligence" }. Aceita "items"
+      // também, por tolerância a outra forma do payload.
+      backendMeta = { status: "ok", fetchedAt: new Date().toISOString(), items: Array.isArray(data.results) ? data.results : (Array.isArray(data.items) ? data.items : []), metrics: data.metrics || null, error: null, httpStatus: 200 };
+    }
+  } catch (error) {
+    backendMeta = { status: "unavailable", fetchedAt: new Date().toISOString(), items: [], error: fetchErrorMessage(error, "Não foi possível alcançar o backend"), httpStatus: null };
+  } finally {
+    backendMetaLoading = false;
+  }
+  if (["executive", "meta-intelligence"].includes(currentRoute())) render();
+  return backendMeta;
+}
+function backendMetaWarning() {
+  if (backendMeta.status !== "unavailable") return "";
+  const s = backendMeta.httpStatus;
+  if (s === 404) return "Backend ainda não tem a Meta Ads Intelligence (HTTP 404) — mostrando só os lançamentos locais do Hunter classificados por tipo de evento; nenhum dado foi inventado. O Worker ao vivo ainda não tem o endpoint /api/meta-intelligence (deploy pendente — outro agente cuida do Worker).";
+  if (s === 503) return "Backend ainda não tem a Meta Ads Intelligence (HTTP 503) — mostrando só os lançamentos locais do Hunter; nenhum dado foi inventado.";
+  if (s) return `Backend ainda não tem a Meta Ads Intelligence (HTTP ${s}) — mostrando só os lançamentos locais do Hunter; nenhum dado foi inventado.`;
+  return "Não foi possível alcançar o backend (erro de rede ou tempo esgotado) — mostrando só os lançamentos locais do Hunter; nenhum dado foi inventado.";
+}
+// Dados efetivos: backend quando status ok (mesclado com os locais por
+// nome+produtor, backend vence em conflito), senão só local.
+function metaIntelligenceEffectiveData() {
+  const local = metaIntelligenceLocalItems();
+  if (backendMeta.status === "ok") {
+    const backendItems = backendMeta.items.map(normalizeMetaItem);
+    const key = (i) => `${String(i.name || "").toLowerCase()}|${String(i.producer || "").toLowerCase()}`;
+    const seen = new Set();
+    const out = [];
+    for (const i of backendItems) { const k = key(i); if (!seen.has(k)) { seen.add(k); out.push(i); } }
+    for (const i of local) { const k = key(i); if (!seen.has(k)) { seen.add(k); out.push(i); } }
+    return { source: "backend", items: out, backendCount: backendItems.length, localExtraCount: out.length - backendItems.length };
+  }
+  return { source: "local", items: local, backendCount: 0, localExtraCount: local.length };
+}
+function metaIntelligenceIndicators(items) {
+  const now = Date.now();
+  const lastSearch = hunterEffectiveData().lastSearch;
+  const producers = new Set(items.map((i) => String(i.producer || "").toLowerCase()).filter(Boolean));
+  const byType = (t) => items.filter((i) => i.eventType === t).length;
+  return {
+    analyzed: items.length,
+    newProducts: lastSearch ? Number(lastSearch.newCount) || 0 : 0,
+    newProducers: producers.size,
+    webinars: byType("Webinar"),
+    workshops: byType("Workshop"),
+    lives: byType("Live"),
+    confirmedAffiliation: items.filter((i) => i.authorization === "Autorização escrita confirmada").length,
+    awaitingConfirmation: items.filter((i) => i.authorization !== "Autorização escrita confirmada").length,
+    upcoming7: items.filter((i) => i.launchDate && new Date(i.launchDate).getTime() >= now && new Date(i.launchDate).getTime() - now <= 7 * 864e5).length,
+    campaignsPaused: state.campaigns.length
+  };
+}
+// Filtros da tela — vivem só nesta sessão de tela.
+let metaIntelFilters = { country: "", language: "", platform: "", date: "", eventType: "" };
+function metaFilteredItems(items) {
+  return items.filter((i) =>
+    (!metaIntelFilters.country || i.country === metaIntelFilters.country) &&
+    (!metaIntelFilters.language || i.language === metaIntelFilters.language) &&
+    (!metaIntelFilters.platform || i.platform === metaIntelFilters.platform) &&
+    (!metaIntelFilters.eventType || i.eventType === metaIntelFilters.eventType) &&
+    (!metaIntelFilters.date || String(i.launchDate || "").startsWith(metaIntelFilters.date)));
+}
+function metaIntelligenceCard(item) {
+  const authorized = item.authorization === "Autorização escrita confirmada";
+  const adUrl = metaAdLibraryUrl(item);
+  const destination = item.productUrl || item.affiliateUrl || "";
+  const sources = (item.sources || []).filter(Boolean);
+  return `<article class="card record">
+    <div class="record-head"><div><h3>${esc(item.name || "Nome não confirmado")}</h3><p class="muted small">${esc(item.producer || "Produtor/anunciante não confirmado")} · ${esc(item.platform || "Plataforma não confirmada")} · ${esc(item.eventType)}${item.isFreeEvent ? " · Evento gratuito" : ""}</p></div><span class="badge ${authorized ? "" : "warn"}">${authorized ? "AUTORIZAÇÃO CONFIRMADA" : "BLOQUEADO PARA ENVIO — AGUARDAR AUTORIZAÇÃO"}</span></div>
+    ${authorized ? "" : `<div class="notice"><div class="notice-icon">!</div><div><b>BLOQUEADO PARA ENVIO — AGUARDAR AUTORIZAÇÃO</b><p>Sem autorização escrita do produtor, esta oportunidade não pode virar campanha enviada. O rascunho pode ser gerado e revisado localmente, sempre pausado.</p></div></div>`}
+    <div class="kv"><span>País</span><b>${esc(item.country || "Não confirmado")}</b></div>
+    <div class="kv"><span>Idioma</span><b>${esc(item.language || "Não confirmado")}</b></div>
+    <div class="kv"><span>Plataforma de afiliados</span><b>${esc(item.platform || "Não confirmada")}</b></div>
+    <div class="kv"><span>Tipo de evento</span><b>${esc(item.eventType)}</b></div>
+    <div class="kv"><span>Data do lançamento/evento</span><b>${item.launchDate ? formatBRT(item.launchDate) : "Não confirmada"}</b></div>
+    <div class="kv"><span>Preço</span><b>${hasEvidenceNumber(item.price) ? money(item.price) : "Não confirmado"}</b></div>
+    <div class="kv"><span>Comissão</span><b>${hasEvidenceNumber(item.commissionPct) ? `${esc(item.commissionPct)}% (${money(Number(item.price) * Number(item.commissionPct) / 100)}/venda)` : "Não confirmada"}</b></div>
+    <div class="kv"><span>CPA máximo (70% da comissão)</span><b>${metaItemCpaLabel(item)}</b></div>
+    ${item.epc != null ? `<div class="kv"><span>EPC líquido</span><b>${money(item.epc)}</b></div>` : ""}
+    <div class="kv"><span>Autorização PPC</span><b>${esc(item.authorization)}</b></div>
+    <div class="kv"><span>Última verificação</span><b>${item.lastChecked ? formatBRT(item.lastChecked) : "Não confirmada"}</b></div>
+    <div class="kv"><span>Grau de confiança</span><b>${esc(metaItemConfidence(item))}</b></div>
+    <p class="small">Anúncio na Meta: <a href="${esc(adUrl)}" target="_blank" rel="noopener noreferrer">Ver anúncio na Biblioteca</a> <span class="muted">(busca montada pela KAREN — a leitura do anúncio é feita na Biblioteca)</span></p>
+    ${destination ? `<p class="small">Página de destino: <a href="${esc(destination)}" target="_blank" rel="noopener noreferrer">${esc(destination)}</a></p>` : `<p class="small muted">Página de destino: Não confirmada</p>`}
+    ${item.affiliateUrl ? `<p class="small">Link oficial de afiliação: <a href="${esc(item.affiliateUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.affiliateUrl)}</a></p>` : `<p class="small muted">Link oficial de afiliação: Não confirmado</p>`}
+    ${item.sourceUrl ? `<p class="small">Fonte do lançamento: <a href="${esc(item.sourceUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.sourceUrl)}</a></p>` : ""}
+    <p class="muted small">Fontes: ${sources.length ? esc(sources.join(", ")) : "Não confirmada"} · Preço, comissão e data vêm da fonte do lançamento acima; o anúncio (anunciante, data de início e destino) deve ser conferido na Biblioteca da Meta. Nada aqui foi inventado.</p>
+    <div class="actions"><a class="btn" href="${esc(adUrl)}" target="_blank" rel="noopener noreferrer">Ver anúncio na Biblioteca</a><button class="btn secondary" data-generate-campaign-meta="${esc(item.id)}">Gerar campanha (rascunho pausado)</button></div>
+  </article>`;
+}
+function renderMetaIntelligence() {
+  const data = metaIntelligenceEffectiveData();
+  const items = data.items;
+  const ind = metaIntelligenceIndicators(items);
+  const backendOk = data.source === "backend";
+  const warning = backendMetaWarning();
+  const filtered = metaFilteredItems(items);
+  const countries = [...new Set(items.map((i) => i.country).filter(Boolean))];
+  const languages = [...new Set(items.map((i) => i.language).filter(Boolean))];
+  const platforms = [...new Set(items.map((i) => i.platform).filter(Boolean))];
+  const sourceLine = backendOk
+    ? `Fonte: <b>Dados do backend (Meta Ads Intelligence)</b> — atualizado às ${backendMeta.fetchedAt ? formatBRT(backendMeta.fetchedAt) : "—"} · ${data.backendCount} item(ns) no backend${data.localExtraCount ? ` + ${data.localExtraCount} registro(s) só local(is)` : ""}.`
+    : `Fonte: <b>Dados locais deste aparelho</b> — lançamentos do Hunter classificados por tipo de evento; o backend ainda não devolveu a Meta Ads Intelligence.`;
+  return `
+    <p class="eyebrow">META ADS INTELLIGENCE</p><h1>Anúncios, webinars e lançamentos</h1>
+    <p class="muted">Lançamentos das fontes públicas cruzados com a Biblioteca de Anúncios da Meta para validação manual. A KAREN monta o link de busca da Biblioteca — a leitura do anúncio (anunciante, data de início, texto e destino) acontece na própria Biblioteca, no navegador do celular.</p>
+    <section class="notice"><div class="notice-icon">!</div><div><b>Limite honesto — o que a KAREN lê e o que ela não lê</b><p><b>Consultáveis automaticamente:</b> Muncheye, SureFire Launch, CBSnooper (ClickBank) e Affiliate.wiki — fontes públicas, sem login.<br><b>Não consultáveis sem login:</b> WarriorPlus, ClickBank marketplace, Digistore24, JVZoo e OfferVault — exigem conta de afiliado ou não têm lista pública.<br><b>Meta Ads Library:</b> pública sem login, mas não devolve lista estruturada por fetch simples e não há API gratuita sem app aprovado — a KAREN monta os links da Biblioteca; a leitura dos anúncios é feita na Biblioteca. Sem comprovação, o campo fica "Não confirmado".</p></div></section>
+    <p class="muted small">${sourceLine} Sem pesquisa, os contadores mostram 0 — nada é inventado.</p>
+    ${warning ? `<div class="notice"><div class="notice-icon">!</div><div><b>Backend sem a Meta Ads Intelligence</b><p>${esc(warning)}</p></div></div>` : ""}
+    ${backendMetaLoading ? `<p class="muted small">Consultando o backend…</p>` : ""}
+    <div class="metrics">
+      <article class="metric"><span>Anúncios/oportunidades analisadas</span><strong>${ind.analyzed}</strong><small>${backendOk ? "backend + local" : "só local"}</small></article>
+      <article class="metric"><span>Novos produtos descobertos</span><strong>${ind.newProducts}</strong><small>Novos na última pesquisa do Hunter</small></article>
+      <article class="metric"><span>Novos produtores</span><strong>${ind.newProducers}</strong><small>Produtores distintos nos resultados</small></article>
+      <article class="metric"><span>Webinars encontrados</span><strong>${ind.webinars}</strong><small>Tipo de evento: webinar</small></article>
+      <article class="metric"><span>Workshops</span><strong>${ind.workshops}</strong><small>Tipo de evento: workshop</small></article>
+      <article class="metric"><span>Lives</span><strong>${ind.lives}</strong><small>Tipo de evento: live</small></article>
+      <article class="metric"><span>Afiliação confirmada</span><strong>${ind.confirmedAffiliation}</strong><small>Autorização escrita confirmada</small></article>
+      <article class="metric"><span>Aguardando confirmação</span><strong>${ind.awaitingConfirmation}</strong><small>Sem autorização escrita</small></article>
+      <article class="metric"><span>Próximos 7 dias</span><strong>${ind.upcoming7}</strong><small>Lançamentos/eventos próximos</small></article>
+      <article class="metric"><span>Campanhas preparadas e pausadas</span><strong>${ind.campaignsPaused}</strong><small>Todas pausadas — nenhuma enviada</small></article>
+    </div>
+    <form id="metaIntelFilterForm" class="panel" style="margin-top:14px"><h2>Filtros</h2><div class="form-grid">
+      <label>País<select name="country"><option value="">Todos</option>${optionList(countries, metaIntelFilters.country)}</select></label>
+      <label>Idioma<select name="language"><option value="">Todos</option>${optionList(languages, metaIntelFilters.language)}</select></label>
+      <label>Plataforma<select name="platform"><option value="">Todas</option>${optionList(platforms, metaIntelFilters.platform)}</select></label>
+      <label>Tipo de evento<select name="eventType"><option value="">Todos</option>${optionList(META_EVENT_TYPES, metaIntelFilters.eventType)}</select></label>
+      <label>Data<input name="date" type="date" value="${esc(metaIntelFilters.date)}"></label>
+    </div><div class="toolbar"><button class="btn secondary">Filtrar oportunidades</button>${(metaIntelFilters.country || metaIntelFilters.language || metaIntelFilters.platform || metaIntelFilters.date || metaIntelFilters.eventType) ? `<button class="btn secondary" type="button" id="metaIntelFilterClear">Limpar filtros</button>` : ""}</div></form>
+    <div class="toolbar"><button class="btn secondary" id="metaIntelBackendRefreshButton">Atualizar dados do backend</button><button class="btn secondary" data-go="adlibrary">Abrir Biblioteca de Anúncios</button><button class="btn secondary" data-go="hunter">Abrir Global Hunter</button></div>
+    <div class="section-head"><h2>Oportunidades</h2><span class="pill">${filtered.length} de ${items.length} registros</span></div>
+    <section class="grid">${filtered.length ? filtered.map(metaIntelligenceCard).join("") : empty("Nenhuma oportunidade com estes filtros", "Limpe os filtros ou faça uma pesquisa no Global Hunter.")}</section>`;
+}
+// Seção compacta no Painel Executivo: os mesmos indicadores, com link
+// para a tela dedicada. Deriva dos mesmos dados da tela (backend quando
+// disponível, senão local) — nenhum número inventado.
+function renderExecutiveMetaIntelligence() {
+  const data = metaIntelligenceEffectiveData();
+  const ind = metaIntelligenceIndicators(data.items);
+  const warning = backendMetaWarning();
+  return `<section class="panel" style="margin-top:18px">
+    <p class="eyebrow">META ADS INTELLIGENCE</p>
+    <h2>Anúncios, webinars e lançamentos</h2>
+    <p class="muted small">${data.source === "backend" ? "Dados do backend (Meta Ads Intelligence)." : "Dados locais deste aparelho — lançamentos do Hunter classificados por tipo de evento."} A KAREN monta os links da Biblioteca da Meta; a leitura dos anúncios é feita na Biblioteca. Sem autorização escrita, tudo fica BLOQUEADO PARA ENVIO.</p>
+    ${warning ? `<div class="notice"><div class="notice-icon">!</div><div><b>Backend sem a Meta Ads Intelligence</b><p>${esc(warning)}</p></div></div>` : ""}
+    <div class="metrics">
+      <article class="metric"><span>Anúncios/oportunidades analisadas</span><strong>${ind.analyzed}</strong><small>${data.source === "backend" ? "backend + local" : "só local"}</small></article>
+      <article class="metric"><span>Novos produtos descobertos</span><strong>${ind.newProducts}</strong><small>Novos na última pesquisa</small></article>
+      <article class="metric"><span>Novos produtores</span><strong>${ind.newProducers}</strong><small>Produtores distintos</small></article>
+      <article class="metric"><span>Webinars</span><strong>${ind.webinars}</strong><small>Encontrados</small></article>
+      <article class="metric"><span>Workshops</span><strong>${ind.workshops}</strong><small>Encontrados</small></article>
+      <article class="metric"><span>Lives</span><strong>${ind.lives}</strong><small>Encontradas</small></article>
+      <article class="metric"><span>Afiliação confirmada</span><strong>${ind.confirmedAffiliation}</strong><small>Autorização escrita</small></article>
+      <article class="metric"><span>Aguardando confirmação</span><strong>${ind.awaitingConfirmation}</strong><small>Sem autorização escrita</small></article>
+      <article class="metric"><span>Próximos 7 dias</span><strong>${ind.upcoming7}</strong><small>Lançamentos/eventos</small></article>
+      <article class="metric"><span>Campanhas preparadas e pausadas</span><strong>${ind.campaignsPaused}</strong><small>Todas pausadas</small></article>
+    </div>
+    <div class="toolbar"><button class="btn" data-go="meta-intelligence">Abrir Meta Ads Intelligence</button><button class="btn secondary" data-go="adlibrary">Biblioteca de Anúncios</button></div>
+  </section>`;
+}
+// Gera o rascunho pausado de uma oportunidade da Meta Intelligence,
+// reaproveitando o gerador existente (15 títulos, 4 descrições,
+// negativas, CPA máximo 70% da comissão confirmada). A oportunidade é
+// salva primeiro em Oportunidades (AGUARDAR AUTORIZAÇÃO) se ainda não
+// estiver lá; sem comissão confirmada, o CPA fica "Não calculado —
+// comissão não confirmada" e a campanha nasce BLOQUEADA. Nada é
+// enviado, ativado ou publicado.
+function metaSaveAndGenerate(itemId) {
+  const item = metaIntelligenceEffectiveData().items.find((i) => i.id === itemId);
+  if (!item) { toast("Oportunidade não encontrada."); return; }
+  let opp = state.opportunities.find((o) => o.hunterResultId === item.hunterResultId || (o.name === item.name && o.producer === (item.producer || "")));
+  if (!opp) {
+    opp = { id: uid(), createdAt: new Date().toISOString(), ...hunterResultToOpportunity({ ...item, network: item.platform, source: (item.sources || [])[0] || "", searchedAt: item.lastChecked }) };
+    state.opportunities.unshift(opp);
+    logActivity("Oportunidade da Meta Ads Intelligence salva (AGUARDAR AUTORIZAÇÃO).");
+    saveState();
+  }
+  startCampaignWizard(opp.id);
+}
+
 function renderExecutiveHunter() {
   const data = hunterEffectiveData();
   const results = data.results;
@@ -789,9 +1246,11 @@ function renderExecutive() {
     </section>
     <section class="notice"><div class="notice-icon">✓</div><div><b>Controle humano ativo</b><p>Campanhas permanecem pausadas. Este aplicativo não ativa anúncios, não gasta dinheiro e não altera sua conta Google Ads.</p></div></section>
     ${renderExecutiveHunter()}
+    ${renderExecutiveMetaIntelligence()}
     <div class="section-head"><div><p class="eyebrow">ÁREAS DE TRABALHO</p><h2>Seu painel</h2></div><span class="pill">${pending} aguardando autorização</span></div>
     <section class="modules">
       ${moduleCard("hunter", "◎", "Global Hunter", "Pesquisa internacional")}
+      ${moduleCard("meta-intelligence", "◈", "Meta Intelligence", "Anúncios e eventos")}
       ${moduleCard("opportunities", "◇", "Oportunidades", "Ofertas e comissões")}
       ${moduleCard("campaigns", "↗", "Campanhas", "Preparação pausada")}
       ${moduleCard("presell", "▤", "Presell", "Páginas e verificações")}
@@ -1137,7 +1596,7 @@ function renderOpportunities() {
     <p class="muted">Cadastre somente dados verificados. A pontuação mede completude das evidências e autorização; ela não promete vendas.</p>
     <form class="panel" id="opportunityForm" style="margin-top:18px">
       <h2>Nova oportunidade</h2>
-      <label>Nome da oferta<input name="name" required></label>
+      <label>Nome da oferta<input name="name" required value="${esc(adLibraryPrefill)}"></label>
       <div class="form-grid">
         <label>Rede<select name="network">${optionList(["ClickBank", "JVZoo", "WarriorPlus", "Digistore24", "Outra"])}</select></label>
         <label>Mercado<select name="market">${optionList(markets)}</select></label>
@@ -1172,7 +1631,7 @@ function renderOpportunities() {
         <label>Vendas<input name="sales" type="number" min="0" step="1" inputmode="numeric" placeholder="Ex.: 100"></label>
       </div>
       <label>Alerta de preço/desconto<input name="priceAlert" placeholder="Ex.: Black Friday 50% OFF até 20/12 — revisar descrições"></label>
-      <label>Observações<textarea name="notes" placeholder="Regras de marca, direct linking, presell, países e riscos."></textarea></label>
+      <label>Observações<textarea name="notes" placeholder="Regras de marca, direct linking, presell, países e riscos.">${adLibraryPrefill ? `Encontrado na Biblioteca de Anúncios (Meta) — termo: ${esc(adLibraryPrefill)}. Preço/comissão: Não confirmado.` : ""}</textarea></label>
       <button class="btn">Salvar oportunidade</button>
     </form>
     <form id="opportunityFilterForm" class="toolbar" style="margin-top:12px"><input name="q" type="search" placeholder="Buscar por nome, rede, mercado ou produtor" value="${esc(opportunityFilter)}" aria-label="Buscar oportunidades" style="flex:1;min-width:180px"><button class="btn secondary">Buscar</button>${opportunityFilter ? `<button class="btn secondary" type="button" id="opportunityFilterClear">Limpar</button>` : ""}</form>
@@ -1547,7 +2006,7 @@ function renderFlook() {
     <section class="grid">${inbox || empty("Nenhum resultado importado", "Os resultados do Flook aparecerão aqui.")}</section>`;
 }
 
-const views = { executive: renderExecutive, hunter: renderHunter, opportunities: renderOpportunities, campaigns: renderCampaigns, presell: renderPresell, reports: renderReports, flook: renderFlook };
+const views = { executive: renderExecutive, hunter: renderHunter, adlibrary: renderAdLibrary, "meta-intelligence": renderMetaIntelligence, opportunities: renderOpportunities, campaigns: renderCampaigns, presell: renderPresell, reports: renderReports, flook: renderFlook };
 
 function render() {
   const route = currentRoute();
@@ -1560,6 +2019,10 @@ function render() {
   // (GET /api/hunter/results); a busca é assíncrona, limitada a 1 vez
   // a cada 5 minutos, e re-renderiza ao concluir. Falha não quebra nada.
   if (route === "executive" || route === "hunter") loadBackendHunter();
+  // Meta Ads Intelligence: GET /api/meta-intelligence no backend; sem
+  // ele, a tela segue com os lançamentos locais do Hunter. Mesmo
+  // throttle de 5 minutos e mesmo aviso honesto de indisponibilidade.
+  if (route === "executive" || route === "meta-intelligence") loadBackendMetaIntelligence();
   window.scrollTo({ top: 0, behavior: "instant" });
 }
 
@@ -1586,6 +2049,16 @@ function bindViewEvents() {
 
   document.getElementById("calculatorForm")?.addEventListener("submit",e=>{e.preventDefault();const d=formData(e.target);const commission=Number(d.commission),conv=Number(d.conversion)/100,margin=Number(d.margin)/100;const cpa=commission*(1-margin);const cpc=cpa*conv;const sales=Number(d.budget)&&commission?Number(d.budget)/commission:0;document.getElementById("calculatorResult").textContent=`CPA máximo: US$ ${cpa.toFixed(2)} · CPC máximo: US$ ${cpc.toFixed(2)} · Ponto de equilíbrio do teste: ${sales.toFixed(2)} vendas. ESTIMATIVA — sem dados reais de CPC/conversão.`;});
   document.getElementById("linkGuardForm")?.addEventListener("submit",async e=>{e.preventDefault();const url=formData(e.target).url;const out=document.getElementById("linkGuardResult");if(!url.startsWith("https://")){out.textContent="Alerta: URL sem HTTPS/SSL.";return;}out.textContent="Verificando...";try{const r=await fetchWithTimeout(`${state.settings.backendUrl}/api/link-guard`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({url})});const d=await r.json().catch(()=>({}));if(!r.ok){out.textContent="Backend Link Guard indisponível.";return;}const chain=Array.isArray(d.chain)?d.chain:[];out.textContent=`Status ${d.status ?? "—"} · destino final ${d.finalUrl || url} · ${chain.length} etapa(s). ${d.warning || ""}`.trim();}catch(error){out.textContent=fetchErrorMessage(error,"Não foi possível confirmar disponibilidade pelo backend.");}});
+  const adLibraryForm = document.getElementById("adLibraryForm");
+  adLibraryForm?.addEventListener("submit", (event) => { event.preventDefault(); const d = formData(adLibraryForm); if (adLibraryRunSearch({ term: d.term, country: d.country, kind: d.kind, exact: Boolean(d.exact), status: d.status })) render(); });
+  document.querySelectorAll("[data-adlibrary-quick]").forEach((button) => button.addEventListener("click", () => { const [term, country] = button.dataset.adlibraryQuick.split("|"); if (adLibraryRunSearch({ term, country })) render(); }));
+  document.querySelectorAll("[data-adlibrary-to-opportunity]").forEach((button) => button.addEventListener("click", () => { adLibraryPrefill = button.dataset.adlibraryToOpportunity || ""; go("opportunities"); }));
+  // Meta Ads Intelligence (v23): filtros, atualizar backend e gerar
+  // rascunho pausado por oportunidade (reaproveita o gerador existente).
+  document.getElementById("metaIntelFilterForm")?.addEventListener("submit", (event) => { event.preventDefault(); metaIntelFilters = formData(event.target); render(); });
+  document.getElementById("metaIntelFilterClear")?.addEventListener("click", () => { metaIntelFilters = { country: "", language: "", platform: "", date: "", eventType: "" }; render(); });
+  document.getElementById("metaIntelBackendRefreshButton")?.addEventListener("click", () => loadBackendMetaIntelligence(true));
+  document.querySelectorAll("[data-generate-campaign-meta]").forEach((button) => button.addEventListener("click", () => metaSaveAndGenerate(button.dataset.generateCampaignMeta)));
   const huntForm = document.getElementById("huntForm");
   huntForm?.addEventListener("submit", (event) => { event.preventDefault(); addRecord("hunts", formData(huntForm), "Investigação do Global Hunter salva."); });
   // Pesquisa automática do Global Hunter: botão destacado, atualizar, filtros,
@@ -1620,7 +2093,7 @@ function bindViewEvents() {
   }));
 
   const opportunityForm = document.getElementById("opportunityForm");
-  opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(opportunityForm); data.isMainFocus = Boolean(data.isMainFocus); if (data.isMainFocus) state.opportunities.forEach((item) => { item.isMainFocus = false; }); addRecord("opportunities", data, "Oportunidade salva."); });
+  opportunityForm?.addEventListener("submit", (event) => { event.preventDefault(); const data = formData(opportunityForm); data.isMainFocus = Boolean(data.isMainFocus); if (data.isMainFocus) state.opportunities.forEach((item) => { item.isMainFocus = false; }); adLibraryPrefill = ""; addRecord("opportunities", data, "Oportunidade salva."); });
   document.querySelectorAll("[data-generate-campaign]").forEach((button) => button.addEventListener("click", () => startCampaignWizard(button.dataset.generateCampaign)));
   document.querySelectorAll("[data-generate-campaign-hunter]").forEach((button) => button.addEventListener("click", () => {
     const r = hunterFindResult(button.dataset.generateCampaignHunter);
